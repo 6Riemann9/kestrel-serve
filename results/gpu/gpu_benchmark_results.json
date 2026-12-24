@@ -1,0 +1,121 @@
+{
+  "gpu_name": "Tesla T4",
+  "vram_gb": 14.56,
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+  "tokenizer_bench": {
+    "vocab_size": 151665,
+    "cold_build_ms": 403.41,
+    "warm_cache_load_ms": 217.76,
+    "loaded_from_cache": true
+  },
+  "exp_a_paged_and_pcie": {
+    "used_triton": true,
+    "pcie_bw": {
+      "d2h_gbps": 10.817,
+      "h2d_gbps": 10.26,
+      "per_block_d2h_ms": 0.0395,
+      "per_block_h2d_ms": 0.0416,
+      "bytes_per_block": 458752.0
+    },
+    "hf_fp16_max_abs_logit_diff": 0.03516,
+    "relocated_offload_bit_diff": 0.0,
+    "relocated_bit_exact": true
+  },
+  "exp_b_resume_ttft": [
+    {
+      "ctx_len": 512,
+      "blocks_freed": 32,
+      "hbm_pool_freed_mb": 14.0,
+      "initial_prefill_ms": 98.87,
+      "d2h_offload_ms": 1.62,
+      "evict_recompute_ttft_ms": 118.32,
+      "reactive_reload_ttft_ms": 38.15,
+      "kestrel_prefetch_ttft_ms": 38.69,
+      "speedup_prefetch_vs_recompute": 3.06,
+      "speedup_prefetch_vs_reactive": 0.99
+    },
+    {
+      "ctx_len": 1024,
+      "blocks_freed": 64,
+      "hbm_pool_freed_mb": 28.0,
+      "initial_prefill_ms": 248.65,
+      "d2h_offload_ms": 2.72,
+      "evict_recompute_ttft_ms": 271.57,
+      "reactive_reload_ttft_ms": 39.34,
+      "kestrel_prefetch_ttft_ms": 36.23,
+      "speedup_prefetch_vs_recompute": 7.5,
+      "speedup_prefetch_vs_reactive": 1.09
+    },
+    {
+      "ctx_len": 2048,
+      "blocks_freed": 128,
+      "hbm_pool_freed_mb": 56.0,
+      "initial_prefill_ms": 708.56,
+      "d2h_offload_ms": 5.18,
+      "evict_recompute_ttft_ms": 743.15,
+      "reactive_reload_ttft_ms": 55.66,
+      "kestrel_prefetch_ttft_ms": 48.6,
+      "speedup_prefetch_vs_recompute": 15.29,
+      "speedup_prefetch_vs_reactive": 1.15
+    },
+    {
+      "ctx_len": 4096,
+      "blocks_freed": 256,
+      "hbm_pool_freed_mb": 112.0,
+      "initial_prefill_ms": 2402.62,
+      "d2h_offload_ms": 9.68,
+      "evict_recompute_ttft_ms": 2453.29,
+      "reactive_reload_ttft_ms": 84.81,
+      "kestrel_prefetch_ttft_ms": 74.51,
+      "speedup_prefetch_vs_recompute": 32.93,
+      "speedup_prefetch_vs_reactive": 1.14
+    }
+  ],
+  "exp_b_concurrent_oom": {
+    "target_concurrency": 12,
+    "ctx_len": 2048,
+    "hbm_blocks": 512,
+    "host_blocks": 3072,
+    "pin_all_max_concurrent_before_oom": 4,
+    "kestrel_completed_sessions": 12,
+    "evict_mean_resume_ttft_ms": 760.57,
+    "kestrel_mean_resume_ttft_ms": 48.25,
+    "resume_ttft_speedup": 15.76
+  },
+  "exp_c_dual_stream_profiler": {
+    "gpu_event_count": 5833,
+    "streams": [
+      "CUDA Stream 7 \u2014 Compute (Qwen2.5 / PagedAttn)",
+      "CUDA Stream 13 \u2014 Async D2H Offload",
+      "CUDA Stream 17 \u2014 Async H2D Prefetch"
+    ],
+    "compute_active_ms": 338.972,
+    "dma_active_ms": 5.848,
+    "overlap_ms": 5.802,
+    "overlap_pct": 99.2
+  },
+  "exp_d_jump_forward": [
+    {
+      "schema": "agent_tool_call",
+      "std_calls": 36,
+      "jf_calls": 18,
+      "call_reduction_pct": 50.0,
+      "std_wall_ms": 2150.762,
+      "jf_wall_ms": 807.713,
+      "wall_speedup": 2.66,
+      "output": "{\"tool\": \"python_math\", \"arguments\": {\"query\": \"sandbox_test tests/test_radix_pool\", \"timeout_ms\": 4000}}"
+    },
+    {
+      "schema": "verifier_decision",
+      "std_calls": 36,
+      "jf_calls": 16,
+      "call_reduction_pct": 55.6,
+      "std_wall_ms": 1614.163,
+      "jf_wall_ms": 698.52,
+      "wall_speedup": 2.31,
+      "output": "{\"verdict\": \"accept\", \"confidence\": 95, \"rationale\": \"The request to run the sandboxed\"}"
+    }
+  ]
+}

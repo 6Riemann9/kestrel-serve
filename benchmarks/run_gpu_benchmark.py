@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import gzip
 import json
 import tempfile
 import time
@@ -40,8 +41,12 @@ from kestrel.engine.paged_qwen import KestrelOOMError, KestrelPagedQwenEngine
 
 
 def render_cuda_timeline_from_trace(trace_path: Path, out_png: Path, title_suffix: str = "") -> dict[str, Any]:
-    """Parse genuine `torch.profiler` Chrome Trace JSON and render a GPU multi-stream timeline."""
-    raw = json.loads(trace_path.read_text(encoding="utf-8"))
+    """Parse genuine `torch.profiler` Chrome Trace JSON(.gz) and render a 2-panel GPU multi-stream timeline."""
+    if trace_path.suffix == ".gz":
+        with gzip.open(trace_path, "rt", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    else:
+        raw = json.loads(trace_path.read_text(encoding="utf-8"))
     events = raw.get("traceEvents", [])
 
     # Collect genuine GPU execution events (kernels & async memcpy) with positive duration
@@ -115,8 +120,13 @@ def render_cuda_timeline_from_trace(trace_path: Path, out_png: Path, title_suffi
     compute_iv = _merge_intervals(
         [(e["rel_start_ms"], e["rel_end_ms"]) for e in gpu_events if e["cat"] == "kernel"]
     )
+    async_dma_streams = {sid for sid, (lbl, _) in stream_roles.items() if "Compute" not in lbl}
     dma_iv = _merge_intervals(
-        [(e["rel_start_ms"], e["rel_end_ms"]) for e in gpu_events if e["cat"] == "gpu_memcpy"]
+        [
+            (e["rel_start_ms"], e["rel_end_ms"])
+            for e in gpu_events
+            if e["cat"] == "gpu_memcpy" and (not async_dma_streams or e["stream"] in async_dma_streams)
+        ]
     )
     total_dma_ms = sum(e - s for s, e in dma_iv)
     total_compute_ms = sum(e - s for s, e in compute_iv)
@@ -149,47 +159,22 @@ def render_cuda_timeline_from_trace(trace_path: Path, out_png: Path, title_suffi
             "ytick.color": "#e6edf3",
         }
     )
-    fig, ax = plt.subplots(figsize=(13.5, max(3.6, 1.35 * len(ordered_streams) + 1.2)), dpi=180)
-
-    y_ticks: list[float] = []
-    y_labels: list[str] = []
-    for row_idx, sid in enumerate(ordered_streams):
-        label, default_color = stream_roles[sid]
-        y_ticks.append(float(row_idx))
-        y_labels.append(label)
-        for ev in by_stream[sid]:
-            name_low = ev["name"].lower()
-            if "dtoh" in name_low:
-                col = "#f59e0b"
-            elif "htod" in name_low:
-                col = "#38bdf8"
-            elif "paged_attention" in name_low or "store_kv" in name_low:
-                col = "#a855f7"
-            else:
-                col = default_color
-            ax.barh(
-                y=row_idx,
-                width=max(ev["dur_ms"], 0.03),
-                left=ev["rel_start_ms"],
-                height=0.58,
-                color=col,
-                alpha=0.92,
-                edgecolor="none",
-            )
-
-    ax.set_yticks(y_ticks)
-    ax.set_yticklabels(y_labels, fontsize=9.5, fontweight="bold")
-    ax.invert_yaxis()
-    ax.set_xlabel("GPU Wall-Clock Time (ms) — Captured Directly via torch.profiler (CUDA Activities)")
-    ax.set_title(
-        f"Real CUDA 3-Stream Overlap Timeline{title_suffix}\n"
-        f"Compute Active: {total_compute_ms:.2f} ms | Async DMA (D2H+H2D): {total_dma_ms:.2f} ms | "
-        f"True Compute||DMA Overlap: {overlap_ms:.2f} ms ({min(100.0, overlap_pct):.1f}%)",
-        fontsize=11.5,
-        fontweight="bold",
-        pad=10,
+    total_span_ms = max(e["rel_end_ms"] for e in gpu_events)
+    zoom_span = (
+        (max(0.0, dma_iv[0][0] - 7.0), min(total_span_ms, dma_iv[-1][1] + 7.0))
+        if dma_iv
+        else None
     )
-    # Add color legend for kernel vs PagedAttention vs D2H vs H2D
+    has_zoom = bool(zoom_span) and (total_span_ms > (zoom_span[1] - zoom_span[0]) * 2.5)
+    if has_zoom and zoom_span is not None:
+        fig, (ax_top, ax_zoom) = plt.subplots(
+            2, 1, figsize=(13.8, max(6.0, 1.15 * len(ordered_streams) * 2 + 1.5)), dpi=180
+        )
+        axes_to_draw = [(ax_top, None), (ax_zoom, zoom_span)]
+    else:
+        fig, ax_top = plt.subplots(figsize=(13.5, max(3.6, 1.35 * len(ordered_streams) + 1.2)), dpi=180)
+        axes_to_draw = [(ax_top, None)]
+
     from matplotlib.patches import Patch
 
     legend_handles = [
@@ -198,8 +183,92 @@ def render_cuda_timeline_from_trace(trace_path: Path, out_png: Path, title_suffi
         Patch(facecolor="#f59e0b", label="Async PCIe D2H Offload (d2h_stream)"),
         Patch(facecolor="#38bdf8", label="Async PCIe H2D Prefetch (h2d_stream)"),
     ]
-    ax.legend(handles=legend_handles, loc="lower right", fontsize=8.3, facecolor="#0d1117", edgecolor="#30363d", ncol=2)
-    ax.grid(axis="x", color="#21262d", linestyle="--", linewidth=0.7)
+
+    for ax, xlim in axes_to_draw:
+        y_ticks: list[float] = []
+        y_labels: list[str] = []
+        for row_idx, sid in enumerate(ordered_streams):
+            label, default_color = stream_roles[sid]
+            y_ticks.append(float(row_idx))
+            y_labels.append(label)
+            for ev in by_stream[sid]:
+                if xlim is not None and (ev["rel_end_ms"] < xlim[0] or ev["rel_start_ms"] > xlim[1]):
+                    continue
+                name_low = ev["name"].lower()
+                if "dtoh" in name_low:
+                    col = "#f59e0b"
+                elif "htod" in name_low:
+                    col = "#38bdf8"
+                elif "paged_attention" in name_low or "store_kv" in name_low:
+                    col = "#a855f7"
+                else:
+                    col = default_color
+                ax.barh(
+                    y=row_idx,
+                    width=max(ev["dur_ms"], 0.015 if xlim is not None else 0.04),
+                    left=ev["rel_start_ms"],
+                    height=0.56,
+                    color=col,
+                    alpha=0.92,
+                    edgecolor="none",
+                )
+        ax.set_yticks(y_ticks)
+        ax.set_yticklabels(y_labels, fontsize=9.2, fontweight="bold")
+        ax.invert_yaxis()
+        ax.grid(axis="x", color="#21262d", linestyle="--", linewidth=0.7)
+        if xlim is not None:
+            ax.set_xlim(xlim[0], xlim[1])
+            ax.set_xlabel("GPU Wall-Clock Time (ms) — Zoomed 3-Stream Concurrent Overlap Window (torch.profiler CUDA Trace)")
+            ax.set_title(
+                f"Zoomed View ({xlim[0]:.1f}–{xlim[1]:.1f} ms): Compute Stream Kernels Running in Parallel with Full-Duplex PCIe D2H & H2D DMA",
+                fontsize=10.5,
+                fontweight="bold",
+                pad=6,
+            )
+            ax.legend(
+                handles=legend_handles,
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.26),
+                fontsize=8.6,
+                facecolor="#0d1117",
+                edgecolor="#30363d",
+                ncol=4,
+            )
+        else:
+            ax.set_xlabel("GPU Wall-Clock Time (ms) — Full 28-Layer Prefill + Decode Trace" if has_zoom else "GPU Wall-Clock Time (ms) — Captured Directly via torch.profiler (CUDA Activities)")
+            ax.set_title(
+                f"Real CUDA 3-Stream Overlap Timeline{title_suffix}\n"
+                f"Compute Active: {total_compute_ms:.2f} ms | Async DMA (D2H+H2D): {total_dma_ms:.2f} ms | "
+                f"True Compute||DMA Overlap: {overlap_ms:.2f} ms ({min(100.0, overlap_pct):.1f}%)",
+                fontsize=11.5,
+                fontweight="bold",
+                pad=8,
+            )
+            if has_zoom and zoom_span is not None:
+                z0, z1 = zoom_span
+                ax.axvspan(z0, z1, color="#fde047", alpha=0.14)
+                ax.axvline(z0, color="#fde047", linestyle=":", linewidth=1.2, alpha=0.85)
+                ax.axvline(z1, color="#fde047", linestyle=":", linewidth=1.2, alpha=0.85)
+                ax.text(
+                    z1 + 6.0,
+                    1.0,
+                    f"← Zoomed 3-Stream Window\n   ({z0:.1f}–{z1:.1f} ms)",
+                    color="#fde047",
+                    fontsize=8.6,
+                    fontweight="bold",
+                    va="center",
+                )
+            else:
+                ax.legend(
+                    handles=legend_handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.26),
+                    fontsize=8.6,
+                    facecolor="#0d1117",
+                    edgecolor="#30363d",
+                    ncol=4,
+                )
+
     fig.tight_layout()
     fig.savefig(out_png, bbox_inches="tight")
     plt.close(fig)

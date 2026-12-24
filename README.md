@@ -1,155 +1,184 @@
-# Kestrel — Tool-RTT-Aware Agentic Inference Engine & Tiered KV-Lease Runtime
-
-> *"Hover across tool pauses, strike back with zero recompute."*
+# Kestrel — Tool-RTT-Aware Tiered KV Offload & PagedAttention Runtime for Multi-Turn Agents
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch 2.4+](https://img.shields.io/badge/PyTorch-CUDA%20Dual--Stream-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![PyTorch + Triton](https://img.shields.io/badge/CUDA-Triton%20PagedAttention-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](src/kestrel/engine/paged_attention.py)
 [![FastAPI OpenAI-Compat](https://img.shields.io/badge/API-OpenAI%20%2B%20SSE%20%2B%20Prometheus-009688?style=flat-square)](src/kestrel/server/app.py)
-[![Tests](https://img.shields.io/badge/Tests-22%2F22%20Passing-10B981?style=flat-square)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-33%2F33%20Passing-10B981?style=flat-square)](tests/)
 [![Open In Colab](https://img.shields.io/badge/Open%20in%20Colab-T4%20%2F%20L4%20%2F%20A100%20GPU-F9AB00?style=flat-square&logo=googlecolab&logoColor=black)](https://colab.research.google.com/github/6Riemann9/kestrel-serve/blob/main/colab/kestrel_gpu_benchmark.ipynb)
 
-**Kestrel** is an end-to-end **Agent × AI Infra** serving runtime that co-designs LLM inference systems (Paged Radix KV caching, two-tier HBM↔Pinned-Host async DMA, continuous batching, constrained structured decoding, and multi-worker prefix routing) with multi-turn, multi-branch **Agentic execution semantics** (tool-call I/O stalls, fan-out/fan-in DAG barriers, and Best-of-N verifier pruning).
+**Kestrel** focuses on a concrete serving bottleneck in multi-turn LLM Agents: **tool-call I/O stalls (0.2s–30s)** that force standard engines to choose between pinning idle KV cache in HBM (causing concurrency OOM) or evicting it (causing expensive quadratic prefill recomputation on tool return).
 
-![Kestrel Live Mission-Control Dashboard](docs/assets/dashboard_preview.png)
+To keep the engineering scope transparent and verifiable, the repository is strictly split into **two layers**:
+
+| Layer | CLI Mode | What Actually Runs |
+|---|---|---|
+| **1. Core GPU Runtime** *(Real PyTorch + Triton)* | `kestrel serve --backend hf` | Real HuggingFace `Qwen2.5` weights bound zero-copy to custom **Triton PagedAttention** kernels operating directly on a pre-allocated physical `hbm_pool`, **3-stream async Pinned-Host D2H/H2D KV offload & predictive prefetch**, fast disk-cached 152K `HFTokenizerAdapter`, and real Jump-Forward constrained JSON decoding (plus optional `xgrammar` backend). |
+| **2. Cluster & Scheduling Simulator** *(Discrete-Event)* | `kestrel serve --backend sim` | Explicitly labeled discrete-event simulator (`"execution_mode": "simulator"`) for multi-worker routing, KV lease policies, Critical-Path DAG scheduling, and Best-of-N pruning studies without requiring a multi-GPU cluster. |
 
 ---
 
-## Why Traditional LLM Serving Breaks on Agentic Workloads
+## Real GPU Results (`Qwen/Qwen2.5-1.5B-Instruct` on NVIDIA Tesla T4)
 
-Single-turn chat engines (standard vLLM / TGI / naive FCFS) treat every LLM request as stateless and independent. Multi-step **Coding Agents**, **Parallel Deep-Research DAGs**, and **Best-of-N Verifier Search** break those assumptions along four coupled bottlenecks:
+All numbers and traces below were executed directly on an **NVIDIA Tesla T4 (14.56 GB VRAM, PyTorch 2.14.1+cu130, CUDA 13.0, Triton 3.8.0)** via [`benchmarks/run_gpu_benchmark.py`](benchmarks/run_gpu_benchmark.py) and [`colab/kestrel_gpu_benchmark.ipynb`](colab/kestrel_gpu_benchmark.ipynb). Raw JSON outputs and the real Kineto/Perfetto CUDA trace are checked in under [`results/gpu/`](results/gpu/).
 
-| Agentic Bottleneck | Failure Mode in Naive Serving | Kestrel Solution |
-|---|---|---|
-| **1. Tool-Call I/O Stalls (20ms–30s)** | `PIN_ALL` exhausts HBM & starves batch admission; `EVICT` triggers catastrophic full-context Prefill recompute on tool return. | **Tool-RTT-Aware Tiered KV Leasing** (`KVLeaseManager`) + **Inclusive Host Shadow Cache** + **Predictive H2D Prefetch** overlapped with tool execution (`CUDA Dual-Stream`). |
-| **2. Parallel DAG Join Barriers** | FCFS delays straggler branches while siblings sit blocked at a join barrier holding shared KV cache. | **Critical-Path & Join-Barrier DAG Scheduler** (`CriticalPathDAGScheduler`) scoring critical-path slack, barrier completion ratio, HBM prefix locality, and starvation age. |
-| **3. Structured JSON Tool-Call Overhead** | Standard constrained decoding still runs 1 serial forward pass per deterministic JSON syntax token (`{"tool": "`, `", "arguments": {`). | **Compressed CharDFA + Jump-Forward Decoder** (`ConstrainedDecoder`) compiling JSON Schemas with first-char vocab indexing, O(1) mask cache, and singular-chain multi-token prefill injection. |
-| **4. Multi-Replica Skew & Wasted BoN Branches** | Round-Robin destroys prefix cache; Consistent Hashing creates hotspot tail spikes; losing Best-of-N branches burn GPU KV & decode steps. | **Prefix-Affinity & Load-Aware Router** (`PrefixAffinityRouter`) + **Verifier-Guided Mid-Flight Branch Pruning** (`SpeculativeBranchPruner`) with instant private-leaf KV reclamation. |
+### 1. Real `torch.profiler` 3-Stream Overlap (Compute ∥ Async D2H ∥ Async H2D)
+
+![Real CUDA 3-Stream Overlap Timeline on Tesla T4](docs/assets/cuda_dual_stream_timeline.png)
+
+* **Verifiable Raw Trace**: Open [`results/gpu/kestrel_cuda_dual_stream_trace.json.gz`](results/gpu/kestrel_cuda_dual_stream_trace.json.gz) (`5,833` real CUDA GPU events) directly in [ui.perfetto.dev](https://ui.perfetto.dev/).
+* **Measured Concurrency**: Compute Stream 7 active **`338.97 ms`** | Async DMA Streams 13 (D2H) + 17 (H2D) active **`5.85 ms`** | **True wall-clock Compute ∥ DMA overlap: `5.80 ms` (`99.2%`)**, with full-duplex D2H (`73.36–78.71 ms`) and H2D (`73.89–79.22 ms`) running simultaneously beneath Qwen2.5 GEMM/MLP and Triton PagedAttention kernels.
+* **Key Profiling Fix (`0.0% → 99.2%` overlap)**: The initial profiler capture showed `0.0%` overlap because (1) `paged_attention_prefill` called `query_lens.max().item()` inside every transformer layer (inserting 28 implicit CPU-GPU sync bubbles per forward pass), and (2) `offload_sequence_async` waited on the global compute stream rather than the target sequence's own `last_compute_event`. Eliminating both sync hazards immediately unlocked 99.2% 3-stream concurrency.
+
+### 2. Anti-OOM Concurrency, Resume TTFT & Real GPU Jump-Forward
+
+![Tesla T4 GPU Benchmark Summary](docs/assets/gpu_benchmark_summary.png)
+
+#### Exp A — Triton PagedAttention Exactness & Coalesced PCIe DMA (`block_size = 16`, `448 KiB/block`)
+
+| Metric | Measured Value (Tesla T4, FP16) |
+|---|---|
+| `KestrelPagedQwenEngine` Triton kernel active | `True` (zero-copy views `hbm_pool[:, layer, 0/1]`) |
+| Max abs logit diff vs HuggingFace `Qwen2ForCausalLM` (FP16) | `0.03516` *(normal FP16 accumulation tolerance)* |
+| Offload → Poison HBM Slot → Relocate to New HBM Slot → Prefetch | **`0.0` (`bit_exact = True`)** |
+| Coalesced Pinned PCIe DMA Bandwidth (`d2h_stream` / `h2d_stream`) | **`10.82 GB/s` D2H** (`0.0395 ms/blk`) · **`10.26 GB/s` H2D** (`0.0416 ms/blk`) |
+| `HFTokenizerAdapter` (`151,665` vocab) startup | **`403.4 ms` cold build** · **`217.8 ms` warm disk-cache load** |
+
+#### Exp B1 — Tool-Return Resume TTFT Sweep (`Qwen2.5-1.5B-Instruct`, `250 ms` Tool Pause)
+
+| Context Length | Physical HBM Freed | Evict + Full Recompute | Reactive H2D Reload | **Kestrel Predictive Prefetch** | Speedup vs Evict | Speedup vs Reactive |
+|---:|---:|---:|---:|---:|---:|---:|
+| `512 tok` | `14.0 MB` (32 blk) | `118.3 ms` | `38.2 ms` | **`38.7 ms`** | `3.06×` | `0.99×` |
+| `1024 tok` | `28.0 MB` (64 blk) | `271.6 ms` | `39.3 ms` | **`36.2 ms`** | `7.50×` | `1.09×` |
+| `2048 tok` | `56.0 MB` (128 blk) | `743.2 ms` | `55.7 ms` | **`48.6 ms`** | **`15.29×`** | `1.15×` |
+| `4096 tok` | `112.0 MB` (256 blk) | `2,453.3 ms` | `84.8 ms` | **`74.5 ms`** | **`32.93×`** | `1.14×` |
+
+#### Exp B2 — 12× Concurrent `2048`-Token Agents on a Tight `512`-Block (`224 MB`) HBM KV Pool
+
+| Policy | Completed Sessions | OOM Status | Mean Resume TTFT | Speedup vs Evict |
+|---|---:|---|---:|---:|
+| `PIN_ALL` | `4 / 12` | **Fails with `KestrelOOMError` at session #5** | — | — |
+| `EVICT + Recompute` | `12 / 12` | `0 OOM` | `760.57 ms` | `1.00×` |
+| **`Kestrel Paged Offload + Prefetch`** | **`12 / 12`** | **`0 OOM`** *(all 512 HBM slots freed during pause)* | **`48.25 ms`** | **`15.76×`** |
+
+#### Exp D — Real `Qwen2.5-1.5B-Instruct` Jump-Forward Constrained Decoding (GPU Wall-Clock, 100% JSON Schema Valid)
+
+| JSON Schema | Standard Calls → JF Calls | Forward Reduction | Standard GPU Wall Time → JF Wall Time | Real Wall-Clock Speedup |
+|---|---:|---:|---:|---:|
+| `agent_tool_call` | `36 → 18` | `-50.0%` | `2,150.8 ms → 807.7 ms` | **`2.66×`** |
+| `verifier_decision` | `36 → 16` | `-55.6%` | `1,614.2 ms → 698.5 ms` | **`2.31×`** |
 
 ---
 
 ## System Architecture
 
 ```mermaid
-flowchart LR
-    Client["OpenAI API / Agent Client"] --> GW["FastAPI Gateway\n(/v1/chat/completions · /v1/agent/run · /metrics)"]
-    GW --> Router["PrefixAffinityRouter\nmin(QueueWait + Prefill(miss) + DMA(host) + Overload)"]
-    Router --> W["KestrelWorkerEngine (×N Replicas)"]
+flowchart TB
+    Client["OpenAI API / Agent Client"] --> GW["FastAPI Gateway\n(/v1/chat/completions · /v1/agent/run · /metrics)\nExplicit execution_mode tagging"]
 
-    subgraph W["Kestrel Worker (Per-GPU)"]
-        Sched["CriticalPathDAGScheduler"] --> Batch["ChunkedPrefill + ContinuousBatch"]
-        Batch <--> FSM["Compressed FSM Jump-Forward Decoder"]
-        Batch <--> Pool["PagedRadixKVPool\n(Chained blake2b + CoW + Inclusive Host Shadow)"]
-        Pool <--> Lease["KVLeaseManager\n(Online Tool RTT Quantiles -> PIN / OFFLOAD+PREFETCH / EVICT)"]
-        Lease <--> CUDA["CUDAPagedKVOffloader\n(Dual Streams d2h/h2d + pin_memory + Event.query)"]
-        Prune["SpeculativeBranchPruner"] --> Pool
+    GW -- "--backend hf" --> Live["Layer 1: LiveHFPagedRuntime (Real GPU)"]
+    GW -- "--backend sim" --> Router["Layer 2: PrefixAffinityRouter (Cluster Simulator)"]
+
+    subgraph Live["Core GPU Runtime (Single-Node Real PyTorch + Triton)"]
+        direction LR
+        Qwen["KestrelPagedQwenEngine\n(Zero-Copy Qwen2.5 Weights)"] <--> Triton["Triton PagedAttention Kernels\n(Direct read/write on hbm_pool)"]
+        Qwen <--> DMA["CUDAPagedKVOffloader\n(Coalesced Run DMA · Per-Seq Events\nStreams: Compute || d2h || h2d)"]
+        Qwen <--> FSM["ConstrainedDecoder\n(Cached 152K Vocab Index · Jump-Forward\nOptional xgrammar backend)"]
     end
 
-    Batch --> Tools["Sandboxed Async Tools\n(AST Math · Read-Only SQLite · Doc Search · Test Sandbox)"]
-    W --> UI["Live Control Room UI + Perfetto/Chrome Trace Export"]
+    subgraph Sim["Cluster & Scheduling Simulator (Discrete-Event)"]
+        direction LR
+        Router --> W["N × KestrelWorkerEngine\n(O(1) Bucketed LRU Radix Pool + KVLeaseManager\n+ CriticalPathDAGScheduler + Verifier Pruner)"]
+        W -- "O(|delta|) prefix sync" --> Router
+    end
 ```
 
-For full state-machine invariants, mathematical cost derivations, and complexity bounds, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Full invariants, cost equations, and complexity bounds are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
-## Verified Experimental Results
+## Discrete-Event Cluster Simulator Benchmarks (`--backend sim`)
 
-> **Methodological Honesty**: Experiments 1–3 below run Kestrel's deterministic continuous-batching engine calibrated to the `colab-t4-qwen7b` roofline profile (explicitly parameterized in [`hardware_profile.py`](src/kestrel/engine/hardware_profile.py)), while Experiment 4 executes real PyTorch tensor operations and real Transformer forward passes on CPU. For **real CUDA GPU HBM freeing, PCIe dual-stream DMA bandwidth, and live `Qwen2.5-1.5B/3B-Instruct` wall-clock numbers**, run the included 1-click Google Colab notebook [`colab/kestrel_gpu_benchmark.ipynb`](colab/kestrel_gpu_benchmark.ipynb).
+> **Methodology & Zero-Cheat Guarantees**: The experiments below evaluate multi-tenant scheduling and 4-worker cluster routing in the discrete-event simulator (`colab-t4-qwen7b` roofline profile, 2K–4K token agent contexts, 0.5s–4s tool RTTs, [`results/ablation_results.json`](results/ablation_results.json)). Jump-Forward tokens explicitly pay batched prefill compute (`hardware.prefill_ms(saved_toks, total_ctx)`) using single-path DFA sampling; Best-of-N pruning pays explicit Step Verifier forward-pass latency (`verifier_overhead_ms`); exposed reload latency is tracked separately from mutable execution counters; and Exp 3 runs **4 real `KestrelWorkerEngine` instances** with fair prefix-hashed `Consistent-Hash (Prefix)`.
 
-### 1. 5-Policy Matrix Ablation & HBM Capacity Pressure Sweep
-
-Workload: 28 mixed multi-tenant Agent jobs (**14 ReAct Coding + 8 Parallel 3-way Fan-Out DAG + 6 Best-of-4 Verifier Search**) under `colab-t4-qwen7b` profile (`block_size = 16`).
+### 1. 5-Policy Matrix & HBM Capacity Pressure Sweep (`23` Mixed Multi-Turn Agent Jobs)
 
 ![Kestrel 5-Policy Ablation Overview](docs/assets/ablation_overview.png)
 
-| Policy (`HBM = 128 blocks`) | P95 Agent JCT (ms) | Speedup vs EVICT | P95 Turn TTFT (ms) | KV Cache Reuse | Recomputed Blocks | Jump-Fwd Saved | Branches Pruned |
+| Policy (`HBM = 640 blocks`) | P95 Agent JCT (ms) | Speedup vs EVICT | P95 TTFT (ms) | KV Reuse | Recomputed Blocks | Exposed Reload (ms) | Verifier Overhead (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `EVICT + FCFS` (Naive) | 45,842.6 | 1.00× | 15,633.0 | 51.4% | 2,873 | 0 | 0 |
-| `PIN_ALL + FCFS` | 52,464.4 | 0.87× *(starved)* | 18,555.6 | 52.6% | 2,818 | 0 | 0 |
-| `LRU_OFFLOAD + FCFS` | 40,326.9 | 1.14× | 14,955.3 | 78.0% | 1,304 | 0 | 0 |
-| `KESTREL (Lease Only)` | 41,956.6 | 1.09× | 13,779.7 | 70.1% | 1,777 | 0 | 0 |
-| **`KESTREL (Full)`** | **21,200.8** | **2.16×** *(2.47× vs Pin)* | **11,772.7** | **73.7%** | **1,308 (-54.5%)** | **3,100** | **12** |
+| `EVICT + FCFS` | `77,943.5` | `1.00×` | `28,562.7` | `48.6%` | `11,730` | `0.0` | `0.0` |
+| `PIN_ALL + FCFS` | `88,217.9` | `0.88×` *(HBM starvation)* | `34,658.6` | `50.5%` | `11,284` | `0.0` | `0.0` |
+| `LRU_OFFLOAD + FCFS` | `52,745.6` | `1.48×` | `18,892.8` | `77.7%` | `5,092` | `7.1` | `0.0` |
+| `KESTREL (Lease Only)` | `53,316.5` | `1.46×` | `18,124.3` | `77.2%` | `5,192` | `6.3` | `0.0` |
+| **`KESTREL (Full)`** | **`38,440.4`** | **`2.03×`** *(2.30× vs Pin)* | **`12,687.9`** | **`76.3%`** | **`4,526` (-61.4%)** | **`4.0`** | **`1,455.7`** |
 
-Across the entire HBM pressure sweep (`96 → 128 → 160 → 224 blocks`), **`KESTREL (Full)` delivers 2.00×–2.20× lower P95 Agent JCT than `EVICT + FCFS`** and eliminates the `PIN_ALL` concurrency cliff (`68,060 ms → 28,493 ms` at `96` blocks, **2.39× faster**).
+Across the full HBM sweep (`512 → 640 → 768 → 1024` blocks), `KESTREL (Full)` reduces P95 Agent JCT by **`1.93×–2.03×`** vs `EVICT + FCFS` and **`2.06×–2.30×`** vs `PIN_ALL + FCFS`.
 
-### 2. Incremental Component Attribution & Real PyTorch Jump-Forward Microbenchmark
+### 2. Incremental Component Attribution & Local CPU Engine Microbenchmark
 
-![Incremental Attribution and Jump-Forward Reduction](docs/assets/component_attribution.png)
+![Incremental Component Attribution](docs/assets/component_attribution.png)
 
-| Incremental Subsystem Stage (`Mixed Workload, 128 HBM blocks`) | P95 Agent JCT (ms) | Cumulative Reduction | KV Reuse % |
-|---|---:|---:|---:|
-| `0. Baseline (EVICT + FCFS)` | 45,842.6 | — | 51.4% |
-| `1. + Tiered KV Lease` | 44,417.8 | -3.1% | 67.8% |
-| `2. + Predictive H2D Prefetch + Inclusive Host Shadow` | 42,267.7 | -7.8% | 71.5% |
-| `3. + Critical-Path & Join-Barrier DAG Scheduler` | 41,610.4 | -9.2% | 71.3% |
-| `4. + Compressed FSM Jump-Forward Decoding` | 25,941.6 | -43.4% | 74.0% |
-| **`5. + Verifier Speculative Branch Pruning (Full)`** | **21,200.8** | **-53.8%** | **73.7%** |
+| Incremental Stage (`Mixed Workload, 640 HBM blocks`) | P95 Agent JCT (ms) | Cumulative Delta | P95 TTFT (ms) | KV Reuse |
+|---|---:|---:|---:|---:|
+| `0. Baseline (EVICT + FCFS)` | `77,943.5` | — | `28,562.7` | `48.6%` |
+| `1. + Tiered KV Lease` | `53,445.3` | **`-31.4%`** | `17,203.1` | `77.7%` |
+| `2. + Predictive Prefetch` *(under saturated FCFS)* | `54,632.8` | `-29.9%` | `18,076.4` | `77.4%` |
+| `3. + Critical-Path DAG Sched` | `53,771.9` | `-31.0%` | `16,391.1` | `77.6%` |
+| `4. + Jump-Forward FSM` *(prefill cost charged)* | `45,691.7` | **`-41.4%`** | `14,049.0` | `77.0%` |
+| **`5. + Verifier Branch Prune (Full)`** *(verifier cost charged)* | **`38,440.4`** | **`-50.7%`** | **`12,687.9`** | **`76.3%`** |
 
-**Real PyTorch Microbenchmarks** (`TinyCausalLM` 2-layer GQA Transformer + `ConstrainedDecoder` + `CUDAPagedKVOffloader`):
-- **Jump-Forward Forward-Call Reduction (100% `jsonschema.validate()` pass rate)**:
-  - `tool_call_simple`: `56 → 17` forward calls (**-69.6%**)
-  - `code_patch_action`: `60 → 12` forward calls (**-80.0%**)
-  - `verifier_verdict`: `48 → 14` forward calls (**-70.8%**)
-- **Real PyTorch KV Offload → Zero GPU Pool → Prefetch Roundtrip**: `max_abs_logit_diff = 0.0` (**bit-exact!**)
+*Note on Stage 2*: Under saturated FCFS queueing alone, prefetching ahead of a deep queue briefly increases HBM occupancy before the turn is admitted (`+1.5%` JCT), whereas pairing prefetch with Critical-Path DAG scheduling cuts P95 TTFT from `18.1s` to `16.4s` and exposed reload latency from `6.5 ms` to `4.0 ms` in the full configuration.
 
-### 3. 4-Worker Multi-Replica Prefix-Affinity Router Benchmark (Hotspot Skew)
-
-180 multi-turn agent continuations across 4 GPU workers (50% traffic skewed to 6 hot sessions):
+### 3. 4 Real `KestrelWorkerEngine` Replicas Routing Benchmark (`120` Skewed Turns)
 
 ![4-Worker Prefix-Affinity Router Comparison](docs/assets/router_comparison.png)
 
-| Routing Strategy | Mean Turn Latency (ms) | P95 Turn Latency (ms) | Prefix Block Hit Rate | Affinity Breaks (Overload Spill) |
-|---|---:|---:|---:|---:|
-| `Round-Robin` | 88.3 | 185.6 | 65.0% | 120 |
-| `Least-Loaded` | 74.8 | 164.4 | 65.5% | 124 |
-| `Consistent-Hash` | 50.6 | 219.6 *(hotspot spike!)* | 86.1% | 10 |
-| **`Kestrel Prefix-Affinity`** | **32.2** *(2.75× vs RR)* | **110.7** *(1.98× vs CH)* | **87.4%** | **4** |
-
----
-
-## Real GPU Benchmarks on Google Colab (T4 / L4 / A100)
-
-No local GPU needed! Open [`colab/kestrel_gpu_benchmark.ipynb`](colab/kestrel_gpu_benchmark.ipynb) in Google Colab (**Runtime → T4 / L4 / A100 GPU**) to run 4 real CUDA benchmarks in ~3 minutes:
-
-1. **Dual-Stream Pinned PCIe DMA Bandwidth & Compute Overlap**: Measures real D2H/H2D GB/s on `CUDAPagedKVOffloader` and async overlap against FP16 GEMM.
-2. **Real `Qwen/Qwen2.5-1.5B-Instruct` (or `3B` on L4/A100) Tool-Pause KV Offload & Prefetch**: Measures actual `torch.cuda.memory_allocated()` freed during tool wait, proves bit-exact continuation logits (`max_abs_diff == 0.0`), and benchmarks resume TTFT (`Evict+Recompute` vs `Reactive Reload` vs `Kestrel Predictive Prefetch`) from `512` to `4096` tokens.
-3. **Real `Qwen2.5` Jump-Forward Constrained Tool-Call Decoding**: Runs real HuggingFace weights through `torch_generate_constrained` with `HFTokenizerAdapter` and verifies 100% JSON Schema validity + real GPU wall-clock speedup.
-4. **Calibrated Profile Export**: Exports `colab_calibrated_profile.json` and `colab_gpu_benchmark.png`.
+| Routing Strategy | Mean Turn Latency (ms) | P95 Turn Latency (ms) | Prefix Hit Rate | Load Imbalance (`max/min`) | Affinity Breaks |
+|---|---:|---:|---:|---:|---:|
+| `Round-Robin` | `911.6` | `1,494.7` | `67.7%` | `1.00×` | `86` |
+| `Least-Loaded` | `940.2` | `1,590.9` | `68.4%` | `1.14×` | `81` |
+| `Consistent-Hash (Prefix)` | `1,004.7` | `2,245.4` *(hotspot queue)* | `89.0%` | `87.0×` | `0` |
+| **`Kestrel Prefix-Affinity`** | **`713.2`** | **`1,435.5`** *(1.56× vs CH)* | **`85.6%`** | **`1.86×`** | **`7`** |
 
 ---
 
 ## Quick Start
 
-### 1. Install (Local CPU / Mac / Linux)
+### 1. Install
 
 ```bash
 git clone https://github.com/6Riemann9/kestrel-serve.git
 cd kestrel-serve
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev]"
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
+# Install PyTorch (CUDA for real GPU runtime, or CPU wheel for local dev/simulator)
+uv pip install --python .venv/bin/python torch
 ```
 
-### 2. Launch the Live Mission-Control Dashboard & OpenAI-Compatible Server
+### 2. Run Real GPU Serving (`--backend hf`)
+
+Serves real `Qwen2.5` weights through `KestrelPagedQwenEngine` + Triton PagedAttention + async KV offload during real sandboxed tool execution (`python_math`, `sql_query`, `doc_search`):
 
 ```bash
-.venv/bin/kestrel serve --host 0.0.0.0 --port 8080 --workers 3
+kestrel serve --backend hf \
+  --model Qwen/Qwen2.5-1.5B-Instruct \
+  --device cuda --dtype float16 \
+  --hbm-blocks 512 --host-blocks 2048 \
+  --port 8080
 ```
 
-Then open `http://localhost:8080` to use the interactive **Agent Playground**, **Multi-Worker HBM/Host Slot Heatmaps**, **Perfetto-style Waterfall Tracer**, **Prometheus `/metrics`**, and **1-Click 5-Policy Ablation Runner**.
-
-Example OpenAI-compatible structured request:
+Structured OpenAI-compatible request (uses real model logits + Jump-Forward constrained decoding):
 
 ```bash
 curl -s http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "kestrel-qwen2.5-7b",
-    "messages": [{"role": "user", "content": "Query GPU profiles"}],
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "messages": [{"role": "user", "content": "Query 5 GPU specs using sql_query"}],
     "json_schema": {
       "type": "object",
       "properties": {
-        "tool": {"type": "string", "enum": ["sql_query", "doc_search"]},
+        "tool": {"type": "string", "enum": ["sql_query", "doc_search", "python_math"]},
         "limit": {"type": "integer"}
       },
       "required": ["tool", "limit"]
@@ -157,18 +186,21 @@ curl -s http://localhost:8080/v1/chat/completions \
   }' | jq .
 ```
 
-### 3. CLI Walkthrough, Full Ablation Suite & Test Suite
+### 3. Run Simulator Dashboard, GPU Benchmark Suite & Test Suite
 
 ```bash
-# Interactive CLI demo (ReAct + Parallel DAG + Best-of-N Verifier Pruning)
-.venv/bin/kestrel demo
+# Multi-worker simulator + Mission-Control Telemetry Dashboard (no GPU required)
+kestrel serve --backend sim --workers 3 --port 8080
 
-# Reproduce all 4 experimental benchmarks + regenerate all charts
-.venv/bin/python -m benchmarks.run_ablation --output results/ablation_results.json
-.venv/bin/python -m benchmarks.plot_results --input results/ablation_results.json --out-dir docs/assets
+# Reproduce real GPU benchmarks + torch.profiler 3-stream trace (requires NVIDIA GPU)
+python -m benchmarks.run_gpu_benchmark --model Qwen/Qwen2.5-1.5B-Instruct --out-dir results/gpu
 
-# Run full 22-test invariant, security, bit-exact PyTorch & API test suite
-.venv/bin/pytest tests/ -v
+# Reproduce all 4 simulator & CPU microbenchmarks + regenerate charts
+python -m benchmarks.run_ablation --output results/ablation_results.json
+python -m benchmarks.plot_results --input results/ablation_results.json --out-dir docs/assets
+
+# Run full invariant, Triton/PagedAttention, API & simulator test suite
+pytest tests/ -v
 ```
 
 ---
@@ -178,40 +210,33 @@ curl -s http://localhost:8080/v1/chat/completions \
 ```text
 kestrel-serve/
 ├── src/kestrel/
-│   ├── config.py                     # Typed configs for HardwareProfile, KVPool, Lease, Scheduler, Router
-│   ├── workloads.py                  # ReAct, Parallel DAG, Best-of-N & Mixed workload generators
-│   ├── kv/
-│   │   ├── block.py                  # 7-state BlockTier FSM + O(1) chained blake2b block hashing
-│   │   ├── radix_pool.py             # PagedRadixKVPool (CoW fork, inclusive Host shadow, stale-hash guard)
-│   │   ├── tool_latency.py           # Online per-tool RTT quantile + EWMA estimator with cold-start shrinkage
-│   │   ├── lease_manager.py          # 3-way cost model (PIN / OFFLOAD+PREFETCH / EVICT) + prefetch ticker
-│   │   └── cuda_offload.py           # Real PyTorch Dual-Stream pinned-memory async DMA offloader
-│   ├── decoding/
-│   │   ├── tokenizer.py              # Local subword tokenizer + HuggingFace AutoTokenizer adapter
-│   │   ├── json_schema_fsm.py        # JSON Schema -> deterministic CharDFA with singular-chain compression
-│   │   └── constrained_decoder.py    # First-char vocab index, O(1) mask cache & Jump-Forward engine
 │   ├── engine/
-│   │   ├── hardware_profile.py       # Calibrated T4 / L4 / A100 / RTX-5070Ti profiles + JSON loader
-│   │   ├── scheduler.py              # CriticalPathDAGScheduler (CP slack + barrier straggler + KV locality)
-│   │   ├── continuous_batch.py       # Chunked-prefill continuous-batching worker + mid-flight branch pruner
-│   │   └── hf_backend.py             # Real PyTorch/HF Qwen2.5 KV offload bridge & Jump-Forward generator
-│   ├── router/
-│   │   └── prefix_router.py          # Multi-worker PrefixAffinityRouter (cache affinity vs overload spill)
-│   ├── agent/
-│   │   ├── tools.py                  # AST-sandboxed Python math, read-only SQLite, doc search, test runner
-│   │   ├── verifier.py               # Pluggable StepVerifier & SpeculativeBranchPruner
-│   │   └── dag_runtime.py            # Live multi-worker AgentClusterRuntime (ReAct / Parallel DAG / BoN)
-│   ├── telemetry/
-│   │   ├── tracer.py                 # Structured Span Tracer with Chrome Trace / Perfetto JSON export
-│   │   └── metrics.py                # Exact percentiles + Prometheus 0.0.4 exposition
-│   ├── server/
-│   │   ├── app.py                    # FastAPI OpenAI-compatible gateway + SSE + Agent + Ablation APIs
-│   │   └── static/index.html         # Zero-dependency live Mission-Control Telemetry Dashboard
-│   └── cli.py                        # `kestrel serve | bench | demo`
-├── benchmarks/                       # Full 4-experiment ablation suite & publication matplotlib scripts
-├── colab/                            # Self-contained Google Colab T4/L4/A100 GPU benchmark notebook
-├── docs/                             # ARCHITECTURE.md and verified benchmark charts
-└── tests/                            # 22 rigorous invariant, fuzzing, security, PyTorch & E2E tests
+│   │   ├── paged_attention.py       # Triton CUDA kernels (_store_kv_paged, decode, prefill) + PyTorch fallback
+│   │   ├── paged_qwen.py            # KestrelPagedQwenEngine (zero-copy Qwen2.5 + physical hbm_pool/host_pool)
+│   │   ├── live_runtime.py          # LiveHFPagedRuntime powering `kestrel serve --backend hf`
+│   │   ├── hf_backend.py            # Generic HF PinnedHostKVPool + KestrelOffloadableCache (zero duplicate HBM)
+│   │   ├── continuous_batch.py      # Discrete-event simulator worker (honest prefill/verifier costing)
+│   │   ├── scheduler.py             # CriticalPathDAGScheduler (CP slack + join-barrier straggler + KV locality)
+│   │   └── hardware_profile.py      # Calibrated GPU roofline profiles + JSON loader
+│   ├── kv/
+│   │   ├── cuda_offload.py          # Coalesced multi-block async DMA (d2h_stream / h2d_stream + pinned pool)
+│   │   ├── radix_pool.py            # O(1) bucketed LRU PagedRadixKVPool + CoW fork + incremental prefix deltas
+│   │   ├── lease_manager.py         # Tool-RTT quantile estimator + 3-way cost model (PIN / OFFLOAD / EVICT)
+│   │   ├── tool_latency.py          # Online per-tool RTT quantile + EWMA estimator with cold-start shrinkage
+│   │   └── block.py                 # 7-state BlockTier FSM + chained blake2b prefix hashing
+│   ├── decoding/
+│   │   ├── tokenizer.py             # Disk-cached fast HFTokenizerAdapter (152K vocab in ~218ms) + local tokenizer
+│   │   ├── json_schema_fsm.py       # JSON Schema -> CharDFA with singular-chain compression
+│   │   └── constrained_decoder.py   # First-char index, O(1) mask cache, Jump-Forward + optional xgrammar backend
+│   ├── router/prefix_router.py      # O(|delta|) incremental multi-worker PrefixAffinityRouter
+│   ├── agent/                       # Sandboxed tools (AST math, read-only SQLite, doc search), verifier & DAG runtime
+│   ├── server/                      # FastAPI gateway (`--backend hf | sim`), SSE streaming, Prometheus & static UI
+│   └── telemetry/                   # Perfetto/Chrome Trace exporter & Prometheus 0.0.4 metrics
+├── benchmarks/                      # `run_gpu_benchmark.py`, `run_ablation.py`, `plot_results.py`
+├── colab/                           # 1-click Google Colab T4/L4/A100 benchmark notebook
+├── results/gpu/                     # Verified Tesla T4 JSON results, calibrated profile & Perfetto .json.gz trace
+├── docs/                            # ARCHITECTURE.md and verified GPU & simulator charts
+└── tests/                           # 33 invariant, bit-exact PagedAttention, API, fuzzing & security tests
 ```
 
 ---

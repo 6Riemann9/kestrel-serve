@@ -1,0 +1,15 @@
+{
+  "name": "gpu-calibrated-qwen2.5-1.5b-instruct",
+  "model_name": "Qwen/Qwen2.5-1.5B-Instruct",
+  "hbm_kv_gb": 6.55,
+  "host_pinned_kv_gb": 10.0,
+  "pcie_bw_gbps": 10.26,
+  "prefill_tok_per_s": 1704.8,
+  "decode_base_ms": 14.0,
+  "decode_per_seq_ms": 0.25,
+  "decode_per_ktok_kv_ms": 0.35,
+  "prefill_base_ms": 4.0,
+  "attn_quad_ms_per_ktok2": 1.6,
+  "dma_launch_overhead_ms": 0.35,
+  "kv_bytes_per_token": 28672
+}
