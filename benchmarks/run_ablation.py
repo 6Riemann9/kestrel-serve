@@ -44,9 +44,7 @@ from kestrel.engine.continuous_batch import (
     KestrelWorkerEngine,
 )
 from kestrel.engine.hardware_profile import get_hardware_profile
-from kestrel.engine.hf_backend import KestrelTensorKVBridge, TinyCausalLM, torch_generate_constrained
-from kestrel.kv.block import compute_block_hashes
-from kestrel.kv.cuda_offload import CUDAPagedKVOffloader
+from kestrel.engine.paged_qwen import KestrelPagedQwenEngine
 from kestrel.kv.tool_latency import ToolLatencyEstimator
 from kestrel.router.prefix_router import PrefixAffinityRouter, WorkerDirectoryEntry
 
@@ -351,11 +349,31 @@ def experiment_3_cluster_routing(hardware_name: str = "colab-t4-qwen7b") -> dict
 
 
 def experiment_4_torch_microbenchmarks() -> dict[str, Any]:
-    """Run real PyTorch Jump-Forward constrained decoding & bit-exact KV offload checks."""
+    """Run real PagedAttention Qwen2 Jump-Forward & zero-copy KV offload roundtrip checks."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
     torch.manual_seed(42)
     tok = SimpleSubwordTokenizer()
-    model = TinyCausalLM(vocab_size=tok.vocab_size, hidden_dim=64, num_layers=2, num_heads=4, num_kv_heads=2)
-    model.eval()
+    cfg = Qwen2Config(
+        vocab_size=tok.vocab_size,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+    )
+    hf_model = Qwen2ForCausalLM(cfg)
+    hf_model.eval()
+    engine = KestrelPagedQwenEngine(
+        hf_model,
+        num_hbm_blocks=32,
+        num_host_blocks=32,
+        block_size=16,
+        device="cpu",
+        dtype=torch.float32,
+    )
 
     schemas = {
         "tool_call_simple": TOOL_CALL_SCHEMA,
@@ -383,13 +401,14 @@ def experiment_4_torch_microbenchmarks() -> dict[str, Any]:
     prompt_ids = tok.encode("System: Output a structured tool call JSON object.\nUser: Run check.\n")
     jf_rows: list[dict[str, Any]] = []
     for name, schema in schemas.items():
-        std = torch_generate_constrained(
-            model, tok, prompt_ids, schema, max_new_tokens=96, enable_jump_forward=False
+        std = engine.generate_constrained(
+            f"std-{name}", prompt_ids, tok, schema, max_new_tokens=96, enable_jump_forward=False
         )
-        jf = torch_generate_constrained(
-            model, tok, prompt_ids, schema, max_new_tokens=96, enable_jump_forward=True
+        engine.release_sequence(f"std-{name}")
+        jf = engine.generate_constrained(
+            f"jf-{name}", prompt_ids, tok, schema, max_new_tokens=96, enable_jump_forward=True
         )
-        # Verify 100% strict JSON Schema conformance on BOTH outputs
+        engine.release_sequence(f"jf-{name}")
         jsonschema.validate(instance=json.loads(std.output_text), schema=schema)
         jsonschema.validate(instance=json.loads(jf.output_text), schema=schema)
         jf_rows.append(
@@ -397,47 +416,43 @@ def experiment_4_torch_microbenchmarks() -> dict[str, Any]:
                 "schema": name,
                 "std_tokens": std.total_tokens,
                 "std_forward_calls": std.model_forward_calls,
+                "std_wall_ms": std.wall_ms,
                 "jf_tokens": jf.total_tokens,
                 "jf_forward_calls": jf.model_forward_calls,
+                "jf_wall_ms": jf.wall_ms,
                 "jf_tokens_skipped": jf.jump_forward_tokens,
                 "forward_call_reduction_pct": round(
                     (1.0 - jf.model_forward_calls / max(std.model_forward_calls, 1)) * 100.0, 2
                 ),
+                "wall_speedup": round(std.wall_ms / max(jf.wall_ms, 0.01), 2),
                 "schema_valid": True,
             }
         )
 
-    # Bit-exact PyTorch KV offload & reload verification
-    seq_tensor = torch.tensor([prompt_ids[:36]], dtype=torch.long)
-    out_orig = model(seq_tensor, use_cache=True)
-    next_tok = torch.tensor([[prompt_ids[0]]], dtype=torch.long)
-    logits_ref = model(next_tok, past_key_values=out_orig["past_key_values"], use_cache=True)["logits"]
+    # Zero-copy PagedAttention KV offload -> overwrite old HBM slots -> relocate -> bit-exact check
+    seq_prompt = prompt_ids[:36]
+    tool_delta = prompt_ids[:6]
+    engine.prefill_sequence("ref", seq_prompt)
+    logits_ref = engine.append_and_prefill("ref", tool_delta).clone()
+    engine.release_sequence("ref")
 
-    offloader = CUDAPagedKVOffloader(
-        num_hbm_blocks=8,
-        num_host_blocks=16,
-        num_layers=2,
-        num_kv_heads=2,
-        block_size=16,
-        head_dim=16,
-        dtype=torch.float32,
-        device="cpu",
-    )
-    bridge = KestrelTensorKVBridge(offloader)
-    hid = bridge.pack_and_offload_async(out_orig["past_key_values"], hbm_slots=[0, 1], host_slots=[0, 1])
-    bridge.wait_offload_complete(hid)
-    # Overwrite original HBM slots to prove reload actually comes from Host pool
-    offloader.hbm_pool.zero_()
-    bridge.prefetch_async(hid, dst_hbm_slots=[4, 5])
-    reloaded_kv = bridge.unpack_reloaded(hid)
-    logits_reloaded = model(next_tok, past_key_values=reloaded_kv, use_cache=True)["logits"]
+    engine.prefill_sequence("offload-test", seq_prompt)
+    engine.offload_sequence_async("offload-test")
+    engine.finish_offload_and_free_hbm("offload-test", synchronize=True)
+    # Poison entire HBM pool to prove continuation truly loads from Pinned Host DRAM
+    engine.offloader.hbm_pool.fill_(999.0)
+    engine.prefetch_sequence_async("offload-test")
+    engine.wait_prefetch_on_compute_stream("offload-test")
+    logits_reloaded = engine.append_and_prefill("offload-test", tool_delta)
+    engine.release_sequence("offload-test")
     max_abs_diff = float((logits_ref - logits_reloaded).abs().max().item())
 
     return {
         "jump_forward_microbenchmark": jf_rows,
         "kv_offload_roundtrip": {
-            "device": str(offloader.device),
-            "seq_len": int(seq_tensor.shape[1]),
+            "device": str(engine.device),
+            "engine": "KestrelPagedQwenEngine",
+            "seq_len": len(seq_prompt),
             "max_abs_logit_diff": max_abs_diff,
             "bit_exact": max_abs_diff == 0.0,
         },

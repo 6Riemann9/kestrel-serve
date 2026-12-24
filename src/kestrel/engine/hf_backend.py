@@ -1,34 +1,51 @@
-"""Real PyTorch & HuggingFace Transformer Execution Backend for Kestrel.
+"""Real PyTorch & HuggingFace Transformer Execution Backends for Kestrel.
 
-Provides:
-1. ``KestrelTensorKVCache``: Extracts real per-layer ``(K, V)`` tensors into
-   ``CUDAPagedKVOffloader``'s pinned host pool asynchronously on ``d2h_stream`` during
-   tool pauses (genuinely freeing GPU HBM), and prefetches them back on ``h2d_stream``
-   before tool completion with bit-exact tensor preservation!
-2. ``hf_generate_with_jump_forward``: Real PyTorch / HuggingFace causal LM generation
-   combining ``ConstrainedDecoder`` logit masking + batched Jump-Forward KV prefill
-   injection (works identically on ``Qwen2.5-1.5B/3B`` on Colab GPU and on
-   ``TinyCausalLM`` on CPU!).
-3. ``TinyCausalLM``: Lightweight 2-layer PyTorch GQA Transformer with real KV cache
-   used in unit tests to verify bit-exact KV offload/reload equivalence and real
-   PyTorch Jump-Forward speedup on CPU without multi-GB weight downloads.
+Provides TWO zero-redundancy GPU KV offload architectures (eliminating double-HBM allocation):
+
+1. **Primary Engine — ``KestrelPagedQwenEngine``** (in ``kestrel.engine.paged_qwen``):
+   True PagedAttention (CUDA Triton kernels + exact PyTorch fallback) reading and writing
+   directly against ``CUDAPagedKVOffloader.hbm_pool`` via ``block_tables``. Zero HF
+   ``DynamicCache`` overhead, zero GPU-to-GPU repack copies, and instant physical slot
+   reclamation during agent tool pauses.
+
+2. **Generic HuggingFace Adapter — ``PinnedHostKVPool`` & ``KestrelOffloadableCache``**:
+   For arbitrary HuggingFace models using native ``transformers.DynamicCache``: allocates
+   ONLY page-locked CPU host buffers (ZERO duplicate GPU ``hbm_pool``!), copies each layer's
+   ``(K, V)`` directly D2H on ``d2h_stream`` with ``non_blocking=True``, immediately drops GPU
+   tensor references to reclaim real ``torch.cuda.memory_allocated()``, and asynchronously
+   prefetches back on ``h2d_stream`` before tool completion.
+
+3. **Lightweight CPU Test Model — ``TinyCausalLM`` & ``torch_generate_constrained``**:
+   Minimal 2-layer PyTorch GQA Transformer for fast CPU CI verification without multi-GB weights.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from kestrel.decoding.constrained_decoder import ConstrainedDecoder
 from kestrel.decoding.tokenizer import TokenizerProtocol
-from kestrel.kv.cuda_offload import CUDAPagedKVOffloader
+from kestrel.engine.paged_qwen import (
+    KestrelOOMError,
+    KestrelPagedQwenEngine,
+    PagedGenerationResult,
+    PagedSequenceState,
+)
+
+
+def _prof_ctx(name: str):
+    if hasattr(torch, "profiler") and hasattr(torch.profiler, "record_function"):
+        return torch.profiler.record_function(name)
+    return nullcontext()
 
 
 class TinyGQAAttention(nn.Module):
@@ -63,14 +80,12 @@ class TinyGQAAttention(nn.Module):
             v = torch.cat([past_kv[1], v], dim=2)
         present_kv = (k, v)
 
-        # Expand GQA KV heads to match Q heads
         k_exp = k.repeat_interleave(self.gqa_groups, dim=1)
         v_exp = v.repeat_interleave(self.gqa_groups, dim=1)
 
         total_len = k_exp.shape[2]
         scores = torch.matmul(q, k_exp.transpose(-2, -1)) / math.sqrt(self.head_dim)
         if seq_len > 1:
-            # Causal mask for prefill / jump-forward multi-token chunks
             past_len = total_len - seq_len
             mask = torch.triu(
                 torch.ones((seq_len, total_len), device=x.device, dtype=torch.bool),
@@ -126,19 +141,16 @@ class TinyCausalLM(nn.Module):
 
 
 # ------------------------------------------------------------------
-# Real Paged KV Extraction & Async HBM <-> Pinned Host Offload Bridge
+# Generic HF DynamicCache Normalization & Zero-Duplicate-HBM Offloader
 # ------------------------------------------------------------------
 def extract_kv_list(past_key_values: Any) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Normalize HuggingFace ``DynamicCache`` (v4/v5) or tuple-list KV cache into ``[(K, V), ...]``."""
     if past_key_values is None:
         return []
-    # transformers v5 DynamicCache stores .layers[i].keys / .values
     if hasattr(past_key_values, "layers") and past_key_values.layers:
         return [(layer.keys, layer.values) for layer in past_key_values.layers]
-    # transformers v4 DynamicCache stores .key_cache / .value_cache
     if hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
         return list(zip(past_key_values.key_cache, past_key_values.value_cache))
-    # Plain list/tuple of (K, V) pairs
     return [(kv[0], kv[1]) for kv in past_key_values]
 
 
@@ -158,142 +170,189 @@ def rebuild_hf_or_list_cache(
     return cache
 
 
-class KestrelTensorKVBridge:
-    """Packs real per-layer ``(K, V)`` tensors into paged blocks for ``CUDAPagedKVOffloader``.
+class PinnedHostKVPool:
+    """CPU-only page-locked Host DRAM pool for zero-duplicate-HBM HuggingFace offloading.
 
-    Demonstrates exact physical offload & reload of real LLM KV caches during tool pauses:
-    1. ``pack_and_offload_async(kv_list)`` packs all full ``block_size`` pages into
-       ``CUDAPagedKVOffloader`` and submits non-blocking D2H copies on ``d2h_stream``.
-       The caller may then drop references to GPU KV tensors so HBM is freed immediately!
-    2. ``prefetch_and_unpack(handle)`` submits non-blocking H2D prefetches on ``h2d_stream``,
-       synchronizes cleanly on the compute stream, and reconstructs bit-exact ``[(K, V), ...]``!
+    Unlike pre-allocating a redundant GPU ``hbm_pool`` alongside HuggingFace ``DynamicCache``,
+    this pool allocates ONLY pinned host buffers on CPU. During tool pauses, live GPU ``(K, V)``
+    tensors are copied directly D2H on ``d2h_stream`` (zero GPU-to-GPU copies!) and dropped so
+    actual ``torch.cuda.memory_allocated()`` shrinks immediately.
     """
 
-    def __init__(self, offloader: CUDAPagedKVOffloader) -> None:
-        self.offloader = offloader
+    def __init__(
+        self,
+        *,
+        max_slots: int,
+        num_layers: int,
+        num_kv_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+        dtype: torch.dtype = torch.float16,
+        device: str | torch.device | None = None,
+    ) -> None:
+        self.max_slots = max_slots
+        self.num_layers = num_layers
+        self.num_kv_heads = num_kv_heads
+        self.max_seq_len = max_seq_len
+        self.head_dim = head_dim
+        self.dtype = dtype
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.is_cuda = self.device.type == "cuda"
+
+        # CPU page-locked storage ONLY — zero GPU HBM allocated by the pool itself!
+        self.host_buffers = torch.empty(
+            (max_slots, num_layers, 2, 1, num_kv_heads, max_seq_len, head_dim),
+            dtype=dtype,
+            device="cpu",
+            pin_memory=self.is_cuda,
+        )
+        self._free_slots: list[int] = list(range(max_slots - 1, -1, -1))
+        self.d2h_stream = torch.cuda.Stream(device=self.device) if self.is_cuda else None
+        self.h2d_stream = torch.cuda.Stream(device=self.device) if self.is_cuda else None
+        self.total_bytes_d2h = 0
+        self.total_bytes_h2d = 0
+
+    def acquire_slot(self) -> int:
+        if not self._free_slots:
+            raise KestrelOOMError("PinnedHostKVPool exhausted")
+        return self._free_slots.pop()
+
+    def release_slot(self, slot: int) -> None:
+        self._free_slots.append(slot)
+
+
+class KestrelOffloadableCache:
+    """Direct D2H/H2D offload handle for native HuggingFace ``DynamicCache`` with ZERO HBM doubling."""
+
+    def __init__(self, host_pool: PinnedHostKVPool) -> None:
+        self.host_pool = host_pool
         self._next_handle_id = 1
         self._handles: dict[int, dict[str, Any]] = {}
 
-    def pack_and_offload_async(
-        self,
-        past_key_values: Any,
-        *,
-        hbm_slots: list[int],
-        host_slots: list[int],
-    ) -> int:
-        """Pack batch=1 KV cache into block-first HBM slots and launch async D2H offload."""
+    def offload_async(self, past_key_values: Any) -> int:
+        """Copy HF ``(K, V)`` directly from GPU to pinned CPU slot on ``d2h_stream`` (1 copy, 0 GPU repack)."""
         kv_list = extract_kv_list(past_key_values)
         if not kv_list:
             raise ValueError("Cannot offload empty past_key_values")
+        bsz, n_kv, seq_len, head_dim = kv_list[0][0].shape
+        assert bsz == 1, "KestrelOffloadableCache expects batch_size=1"
+        if seq_len > self.host_pool.max_seq_len:
+            raise ValueError(f"seq_len={seq_len} exceeds pool max_seq_len={self.host_pool.max_seq_len}")
 
-        bsz, n_kv_heads, seq_len, head_dim = kv_list[0][0].shape
-        assert bsz == 1, "Paged offload bridge expects batch_size=1 sequence cache"
-        p = self.offloader.block_size
-        n_full = seq_len // p
-        rem = seq_len % p
-        if len(hbm_slots) < n_full or len(host_slots) < n_full:
-            raise ValueError(f"Need at least {n_full} HBM & Host slots for seq_len={seq_len}, block_size={p}")
-
-        handle_id = self._next_handle_id
+        slot = self.host_pool.acquire_slot()
+        hid = self._next_handle_id
         self._next_handle_id += 1
+        src_dev = kv_list[0][0].device
+        src_dtype = kv_list[0][0].dtype
+        done_ev = None
 
-        block_ids: list[int] = []
-        for blk_idx in range(n_full):
-            s0 = blk_idx * p
-            s1 = s0 + p
-            hbm_slot = hbm_slots[blk_idx]
-            host_slot = host_slots[blk_idx]
-            # Write each layer's K and V slice into Block-First pool tensor
-            for layer_idx, (k, v) in enumerate(kv_list):
-                self.offloader.hbm_pool[hbm_slot, layer_idx, 0].copy_(k[0, :, s0:s1, :])
-                self.offloader.hbm_pool[hbm_slot, layer_idx, 1].copy_(v[0, :, s0:s1, :])
-            bid = handle_id * 10_000 + blk_idx
-            self.offloader.offload_block_async(bid, hbm_slot, host_slot)
-            block_ids.append(bid)
+        with _prof_ctx("kestrel_hf_direct_d2h"):
+            if self.host_pool.is_cuda and self.host_pool.d2h_stream is not None and src_dev.type == "cuda":
+                ready_ev = torch.cuda.Event()
+                ready_ev.record(torch.cuda.current_stream(src_dev))
+                self.host_pool.d2h_stream.wait_event(ready_ev)
+                with torch.cuda.stream(self.host_pool.d2h_stream):
+                    for layer_idx, (k, v) in enumerate(kv_list):
+                        self.host_pool.host_buffers[slot, layer_idx, 0, :, :, :seq_len, :].copy_(
+                            k, non_blocking=True
+                        )
+                        self.host_pool.host_buffers[slot, layer_idx, 1, :, :, :seq_len, :].copy_(
+                            v, non_blocking=True
+                        )
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(self.host_pool.d2h_stream)
+            else:
+                for layer_idx, (k, v) in enumerate(kv_list):
+                    self.host_pool.host_buffers[slot, layer_idx, 0, :, :, :seq_len, :].copy_(k)
+                    self.host_pool.host_buffers[slot, layer_idx, 1, :, :, :seq_len, :].copy_(v)
 
-        # Keep small partial tail (< block_size tokens) on CPU as well
-        tail_cpu: list[tuple[torch.Tensor, torch.Tensor]] = []
-        if rem > 0:
-            s0 = n_full * p
-            for k, v in kv_list:
-                tail_cpu.append((k[:, :, s0:, :].detach().cpu(), v[:, :, s0:, :].detach().cpu()))
+        bytes_moved = len(kv_list) * 2 * bsz * n_kv * seq_len * head_dim * kv_list[0][0].element_size()
+        self.host_pool.total_bytes_d2h += int(bytes_moved)
 
-        self._handles[handle_id] = {
+        self._handles[hid] = {
+            "slot": slot,
             "num_layers": len(kv_list),
-            "num_kv_heads": n_kv_heads,
-            "head_dim": head_dim,
+            "num_kv_heads": n_kv,
             "seq_len": seq_len,
-            "n_full": n_full,
-            "host_slots": list(host_slots[:n_full]),
-            "block_ids": block_ids,
-            "tail_cpu": tail_cpu,
-            "orig_dtype": kv_list[0][0].dtype,
-            "orig_device": kv_list[0][0].device,
+            "head_dim": head_dim,
+            "device": src_dev,
+            "dtype": src_dtype,
+            "d2h_event": done_ev,
+            "h2d_event": None,
+            "staged_gpu_kv": None,
         }
-        return handle_id
+        return hid
 
     def wait_offload_complete(self, handle_id: int) -> None:
         meta = self._handles[handle_id]
-        for bid in meta["block_ids"]:
-            self.offloader.synchronize_block(bid)
+        if meta["d2h_event"] is not None:
+            meta["d2h_event"].synchronize()
+            meta["d2h_event"] = None
 
-    def prefetch_async(self, handle_id: int, dst_hbm_slots: list[int]) -> list[int]:
-        """Launch async H2D prefetch for all offloaded blocks of ``handle_id``."""
+    def prefetch_async(self, handle_id: int) -> None:
+        """Start non-blocking H2D copy directly into fresh GPU ``(K, V)`` tensors on ``h2d_stream``."""
         meta = self._handles[handle_id]
-        n_full = meta["n_full"]
-        assert len(dst_hbm_slots) >= n_full
-        prefetch_bids: list[int] = []
-        for idx in range(n_full):
-            bid = handle_id * 10_000 + 5_000 + idx
-            self.offloader.prefetch_block_async(bid, meta["host_slots"][idx], dst_hbm_slots[idx])
-            prefetch_bids.append(bid)
-        meta["prefetch_bids"] = prefetch_bids
-        meta["dst_hbm_slots"] = list(dst_hbm_slots[:n_full])
-        return prefetch_bids
+        self.wait_offload_complete(handle_id)
+        slot = meta["slot"]
+        seq_len = meta["seq_len"]
+        dev = meta["device"]
+        dtype = meta["dtype"]
+        shape = (1, meta["num_kv_heads"], seq_len, meta["head_dim"])
 
-    def unpack_reloaded(
-        self,
-        handle_id: int,
-        *,
-        as_hf_dynamic_cache: bool = False,
-    ) -> Any:
-        """Wait on H2D events and reconstruct bit-exact per-layer ``(K, V)`` tensors."""
-        meta = self._handles[handle_id]
-        for bid in meta.get("prefetch_bids", []):
-            self.offloader.synchronize_block(bid)
-
-        n_layers = meta["num_layers"]
-        n_full = meta["n_full"]
-        p = self.offloader.block_size
-        dst_slots = meta["dst_hbm_slots"]
-        dev = meta["orig_device"]
-        dtype = meta["orig_dtype"]
-
-        kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for layer_idx in range(n_layers):
-            if n_full > 0:
-                k_blocks = [
-                    self.offloader.hbm_pool[slot, layer_idx, 0].unsqueeze(0)
-                    for slot in dst_slots
-                ]
-                v_blocks = [
-                    self.offloader.hbm_pool[slot, layer_idx, 1].unsqueeze(0)
-                    for slot in dst_slots
-                ]
-                k_full = torch.cat(k_blocks, dim=2)
-                v_full = torch.cat(v_blocks, dim=2)
+        gpu_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+        done_ev = None
+        with _prof_ctx("kestrel_hf_direct_h2d"):
+            if self.host_pool.is_cuda and self.host_pool.h2d_stream is not None and dev.type == "cuda":
+                with torch.cuda.stream(self.host_pool.h2d_stream):
+                    for layer_idx in range(meta["num_layers"]):
+                        k_dst = torch.empty(shape, dtype=dtype, device=dev)
+                        v_dst = torch.empty(shape, dtype=dtype, device=dev)
+                        k_dst.copy_(
+                            self.host_pool.host_buffers[slot, layer_idx, 0, :, :, :seq_len, :],
+                            non_blocking=True,
+                        )
+                        v_dst.copy_(
+                            self.host_pool.host_buffers[slot, layer_idx, 1, :, :, :seq_len, :],
+                            non_blocking=True,
+                        )
+                        gpu_kv.append((k_dst, v_dst))
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(self.host_pool.h2d_stream)
             else:
-                k_full = torch.empty((1, meta["num_kv_heads"], 0, meta["head_dim"]), device=dev, dtype=dtype)
-                v_full = torch.empty((1, meta["num_kv_heads"], 0, meta["head_dim"]), device=dev, dtype=dtype)
+                for layer_idx in range(meta["num_layers"]):
+                    k_dst = self.host_pool.host_buffers[slot, layer_idx, 0, :, :, :seq_len, :].to(
+                        device=dev, dtype=dtype, copy=True
+                    )
+                    v_dst = self.host_pool.host_buffers[slot, layer_idx, 1, :, :, :seq_len, :].to(
+                        device=dev, dtype=dtype, copy=True
+                    )
+                    gpu_kv.append((k_dst, v_dst))
 
-            if meta["tail_cpu"]:
-                kt, vt = meta["tail_cpu"][layer_idx]
-                k_full = torch.cat([k_full, kt.to(device=dev, dtype=dtype)], dim=2)
-                v_full = torch.cat([v_full, vt.to(device=dev, dtype=dtype)], dim=2)
+        bytes_moved = meta["num_layers"] * 2 * meta["num_kv_heads"] * seq_len * meta["head_dim"] * gpu_kv[0][0].element_size()
+        self.host_pool.total_bytes_h2d += int(bytes_moved)
+        meta["staged_gpu_kv"] = gpu_kv
+        meta["h2d_event"] = done_ev
 
-            kv_list.append((k_full.to(dtype=dtype), v_full.to(dtype=dtype)))
-
+    def finalize_prefetch(self, handle_id: int, *, as_hf_dynamic_cache: bool = False) -> Any:
+        """Record GPU compute-stream wait on H2D completion (no CPU stall!) and return live cache."""
+        meta = self._handles[handle_id]
+        if meta["staged_gpu_kv"] is None:
+            self.prefetch_async(handle_id)
+        if meta["h2d_event"] is not None and self.host_pool.is_cuda:
+            torch.cuda.current_stream(meta["device"]).wait_event(meta["h2d_event"])
+            meta["h2d_event"] = None
+        kv_list = meta["staged_gpu_kv"]
+        meta["staged_gpu_kv"] = None
         return rebuild_hf_or_list_cache(kv_list, as_hf_dynamic_cache=as_hf_dynamic_cache)
+
+    def release(self, handle_id: int) -> None:
+        meta = self._handles.pop(handle_id, None)
+        if meta is not None:
+            if meta["d2h_event"] is not None:
+                meta["d2h_event"].synchronize()
+            if meta["h2d_event"] is not None:
+                meta["h2d_event"].synchronize()
+            self.host_pool.release_slot(meta["slot"])
 
 
 @dataclass
@@ -320,11 +379,7 @@ def torch_generate_constrained(
     enable_jump_forward: bool = True,
     device: str | torch.device = "cpu",
 ) -> TorchJumpForwardBenchmarkResult:
-    """Run real PyTorch KV-cached generation with FSM Logit Masking & Jump-Forward prefill!
-
-    Works seamlessly with BOTH ``TinyCausalLM`` (CPU unit tests) and real HuggingFace
-    ``AutoModelForCausalLM`` (e.g., ``Qwen2.5-1.5B-Instruct`` on Google Colab GPU).
-    """
+    """Run real PyTorch KV-cached generation with FSM Logit Masking & Jump-Forward prefill!"""
     dev = torch.device(device)
     decoder = ConstrainedDecoder(schema, tokenizer)
     state = decoder.dfa.start_state
@@ -339,7 +394,6 @@ def torch_generate_constrained(
         torch.cuda.synchronize(dev)
     t0 = time.perf_counter()
 
-    # 1. Initial prompt prefill
     prompt_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
     logits_t, past = _call_model(prompt_tensor, None)
     last_logits = logits_t[0, -1].float().cpu().numpy()
@@ -353,7 +407,6 @@ def torch_generate_constrained(
         if enable_jump_forward:
             jf = decoder.try_jump_forward(state)
             if jf.jumped and jf.forced_token_ids:
-                # Batch-prefill ALL deterministic forced tokens in a SINGLE forward pass!
                 generated.extend(jf.forced_token_ids)
                 state = jf.new_state
                 jf_events += 1
@@ -393,7 +446,6 @@ def torch_generate_constrained(
         torch.cuda.synchronize(dev)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     total_toks = len(generated)
-    # Exclude initial prompt prefill call when reporting decode forward-step savings
     decode_calls = max(0, forward_calls - 1)
     reduction_pct = (1.0 - decode_calls / max(total_toks, 1)) * 100.0
 
@@ -406,3 +458,18 @@ def torch_generate_constrained(
         wall_ms=round(wall_ms, 3),
         step_reduction_pct=round(max(0.0, reduction_pct), 2),
     )
+
+
+__all__ = [
+    "KestrelOOMError",
+    "KestrelOffloadableCache",
+    "KestrelPagedQwenEngine",
+    "PagedGenerationResult",
+    "PagedSequenceState",
+    "PinnedHostKVPool",
+    "TinyCausalLM",
+    "TorchJumpForwardBenchmarkResult",
+    "extract_kv_list",
+    "rebuild_hf_or_list_cache",
+    "torch_generate_constrained",
+]
