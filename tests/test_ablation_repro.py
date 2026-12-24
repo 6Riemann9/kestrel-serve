@@ -61,3 +61,25 @@ def test_colab_notebook_valid_json_and_all_code_cells_parse_cleanly() -> None:
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"]) if isinstance(cell["source"], list) else cell["source"]
         ast.parse(src, filename=f"colab_cell_{idx}")
+
+
+def test_cuda_dual_stream_timeline_renderer_parses_chrome_trace_and_measures_overlap(tmp_path) -> None:
+    from benchmarks.run_gpu_benchmark import render_cuda_timeline_from_trace
+
+    fake_trace = {
+        "traceEvents": [
+            {"ph": "X", "cat": "kernel", "name": "_paged_attention_decode_kernel", "ts": 1000.0, "dur": 5000.0, "args": {"stream": 7}},
+            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH (Device -> Pinned)", "ts": 1500.0, "dur": 3000.0, "args": {"stream": 14}},
+            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy HtoD (Pinned -> Device)", "ts": 2500.0, "dur": 3500.0, "args": {"stream": 15}},
+        ]
+    }
+    tr_path = tmp_path / "trace.json"
+    out_png = tmp_path / "timeline.png"
+    tr_path.write_text(json.dumps(fake_trace), encoding="utf-8")
+
+    stats = render_cuda_timeline_from_trace(tr_path, out_png, title_suffix=" (test)")
+    assert out_png.exists() and out_png.stat().st_size > 1000
+    assert stats["gpu_event_count"] == 3
+    assert stats["overlap_ms"] > 4.0
+    assert stats["overlap_pct"] > 80.0
+

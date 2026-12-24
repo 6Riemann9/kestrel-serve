@@ -37,13 +37,15 @@ def plot_ablation_overview(data: dict, out_path: Path) -> None:
     """3-panel overview: P95 JCT, P95 TTFT & KV Reuse, and HBM Capacity Sweep."""
     _apply_style()
     exp1 = data["exp1_policy_sweep"]
-    row_128 = exp1["by_hbm_blocks"]["128"]
+    hbm_sizes = exp1["hbm_blocks_sweep"]
+    ref_hbm = hbm_sizes[1] if len(hbm_sizes) > 1 else hbm_sizes[0]
+    row_ref = exp1["by_hbm_blocks"][str(ref_hbm)]
     labels = [
         r["label"]
         .replace("LRU_OFFLOAD + FCFS", "LRU Offload\n+ FCFS")
         .replace(" + ", "\n+ ")
         .replace(" (", "\n(")
-        for r in row_128
+        for r in row_ref
     ]
     colors = ["#f43f5e", "#f59e0b", "#a855f7", "#38bdf8", "#10b981"]
 
@@ -51,20 +53,20 @@ def plot_ablation_overview(data: dict, out_path: Path) -> None:
 
     # Panel A: P95 Agent JCT
     ax = axes[0]
-    jcts = [r["jct_p95_ms"] for r in row_128]
+    jcts = [r["jct_p95_ms"] for r in row_ref]
     bars = ax.bar(range(len(labels)), jcts, color=colors, width=0.62, edgecolor="#0d1117")
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, fontsize=8.5)
     ax.set_ylabel("P95 Agent Job Completion Time (ms)")
-    ax.set_title("A. P95 Agent JCT (Lower is Better)\n[128 HBM Blocks · Mixed Workload]")
+    ax.set_title(f"A. P95 Agent JCT (Lower is Better)\n[{ref_hbm} HBM Blocks · 2K–4K Agent Simulator]")
     ax.grid(axis="y", alpha=0.6)
     for bar, v in zip(bars, jcts):
         ax.text(bar.get_x() + bar.get_width() / 2, v + max(jcts) * 0.02, f"{v:.0f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
 
     # Panel B: P95 TTFT vs KV Reuse
     ax = axes[1]
-    ttfts = [r["ttft_p95_ms"] for r in row_128]
-    reuse = [r["kv_reuse_rate"] * 100.0 for r in row_128]
+    ttfts = [r["ttft_p95_ms"] for r in row_ref]
+    reuse = [r["kv_reuse_rate"] * 100.0 for r in row_ref]
     bars2 = ax.bar(range(len(labels)), ttfts, color=colors, width=0.58, alpha=0.9)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, fontsize=8.5)
@@ -81,8 +83,7 @@ def plot_ablation_overview(data: dict, out_path: Path) -> None:
 
     # Panel C: HBM Pressure Sweep
     ax = axes[2]
-    hbm_sizes = exp1["hbm_blocks_sweep"]
-    policy_names = [r["label"] for r in row_128]
+    policy_names = [r["label"] for r in row_ref]
     markers = ["x", "s", "^", "D", "o"]
     for p_idx, p_name in enumerate(policy_names):
         ys = [exp1["by_hbm_blocks"][str(hb)][p_idx]["jct_p95_ms"] for hb in hbm_sizes]
@@ -93,7 +94,7 @@ def plot_ablation_overview(data: dict, out_path: Path) -> None:
     ax.grid(True, alpha=0.6)
     ax.legend(fontsize=7.8, loc="upper right", facecolor="#0d1117", edgecolor="#30363d")
 
-    fig.suptitle("Kestrel Agentic Inference Runtime — 5-Policy Ablation (Colab T4 / Qwen2.5-7B Profile)", fontsize=13.5, fontweight="bold", y=1.02)
+    fig.suptitle("Kestrel Cluster Simulator — 5-Policy Ablation (2K–4K Agent Contexts, Colab T4 / Qwen2.5-7B Roofline)", fontsize=13.0, fontweight="bold", y=1.02)
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
@@ -134,7 +135,7 @@ def plot_component_attribution(data: dict, out_path: Path) -> None:
     jf_calls = [r["jf_forward_calls"] for r in jf_rows]
     x = np.arange(len(s_names))
     w = 0.34
-    b1 = ax.bar(x - w / 2, std_calls, width=w, color="#64748b", label="Standard FSM Masking")
+    ax.bar(x - w / 2, std_calls, width=w, color="#64748b", label="Standard FSM Masking")
     b2 = ax.bar(x + w / 2, jf_calls, width=w, color="#10b981", label="Kestrel Jump-Forward FSM")
     ax.set_xticks(x)
     ax.set_xticklabels(s_names, fontsize=9.5)
@@ -179,7 +180,7 @@ def plot_router_comparison(data: dict, out_path: Path) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel("Latency (ms) — Lower is Better")
-    ax.set_title("A. 4-Worker Cluster Turn Latency (Hotspot Multi-Turn Traffic)")
+    ax.set_title("A. 4 Real Worker Engines Turn Latency (Skewed Prefix Traffic)")
     ax.grid(axis="y", alpha=0.6)
     ax.legend(facecolor="#0d1117", edgecolor="#30363d")
     for xi, m, p in zip(x, means, p95s):
