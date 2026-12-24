@@ -1,0 +1,727 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Kestrel — Agentic Inference & Tiered KV-Lease Control Room</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel-alt: #161f31;
+    --border: #243047;
+    --text: #e5edf8;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --emerald: #10b981;
+    --cyan: #06b6d4;
+    --amber: #f59e0b;
+    --violet: #a855f7;
+    --rose: #f43f5e;
+    --lime: #84cc16;
+    --slate: #475569;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px 24px;
+    background: #0d1320;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .logo-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    font-family: var(--mono);
+    color: #06101b;
+    font-size: 16px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+  .brand .sub {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .header-pills {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .pill.live { border-color: #10b98166; color: #34d399; }
+  .pill a { color: var(--accent); text-decoration: none; }
+
+  main {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 18px 24px 48px;
+    display: grid;
+    gap: 18px;
+  }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 650px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .kpi .val {
+    font-family: var(--mono);
+    font-size: 21px;
+    font-weight: 700;
+    margin-top: 4px;
+  }
+  .kpi .hint {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Layout Grids */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1.08fr 1fr;
+    gap: 18px;
+  }
+  @media (max-width: 1024px) { .two-col { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid #1e293b;
+    padding-bottom: 10px;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: #1e293b;
+    color: var(--accent);
+  }
+
+  /* Controls */
+  textarea, select, input {
+    background: #0b111e;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-family: var(--sans);
+    font-size: 13px;
+    width: 100%;
+  }
+  textarea { resize: vertical; min-height: 62px; }
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--text);
+    padding: 7px 13px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+  button:hover { border-color: var(--accent); color: #fff; }
+  button.primary {
+    background: linear-gradient(135deg, #0284c7, #0d9488);
+    border-color: transparent;
+    color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.12); }
+  button:disabled { opacity: 0.5; cursor: wait; }
+
+  /* Step Timeline Cards */
+  .steps-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .step-item {
+    background: #0c1220;
+    border: 1px solid #1e2a40;
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 12.5px;
+  }
+  .step-item .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .code-line {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: #080c15;
+    padding: 6px 8px;
+    border-radius: 6px;
+    overflow-x: auto;
+    color: #bae6fd;
+    margin-top: 4px;
+  }
+
+  /* Heatmap */
+  .workers-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .worker-box {
+    background: #0c1220;
+    border: 1px solid #1e2a40;
+    border-radius: 10px;
+    padding: 11px;
+  }
+  .worker-head {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-bottom: 7px;
+  }
+  .slot-grid {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    gap: 2.5px;
+    margin: 6px 0 8px;
+  }
+  .slot {
+    height: 10px;
+    border-radius: 2px;
+    background: #1b2436;
+  }
+  .slot.hbm_active { background: var(--emerald); }
+  .slot.hbm_pinned { background: var(--cyan); }
+  .slot.hbm_evictable { background: #3b82f6; }
+  .slot.offloading { background: var(--amber); }
+  .slot.host_pinned { background: var(--violet); }
+  .slot.prefetching { background: var(--lime); }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  /* Gantt Waterfall */
+  .waterfall-wrap {
+    overflow-x: auto;
+    background: #0a0f1a;
+    border: 1px solid #1e2a40;
+    border-radius: 8px;
+    padding: 10px;
+    min-height: 170px;
+  }
+  .gantt-row {
+    display: grid;
+    grid-template-columns: 165px 1fr;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 0;
+    border-bottom: 1px dashed #162033;
+  }
+  .gantt-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gantt-track {
+    position: relative;
+    height: 18px;
+    background: #0f172a;
+    border-radius: 4px;
+  }
+  .gantt-bar {
+    position: absolute;
+    top: 2px;
+    height: 14px;
+    border-radius: 3px;
+    min-width: 4px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    color: #06101b;
+    font-weight: 700;
+    padding: 0 4px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  /* Ablation Table & Bars */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 9px;
+    border-bottom: 1px solid #1e293b;
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  tr.highlight-row { background: #0f293a66; }
+  .bar-bg {
+    width: 100%;
+    height: 8px;
+    background: #1e293b;
+    border-radius: 99px;
+    overflow: hidden;
+    margin-top: 3px;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #0ea5e9, #10b981);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo-badge">K</div>
+    <div>
+      <h1>KESTREL // Agentic Inference &amp; Tiered KV-Lease Control Room</h1>
+      <div class="sub">Tool-RTT-Aware KV Leasing · Critical-Path DAG Scheduling · Compressed FSM Jump-Forward · Prefix-Affinity Routing</div>
+    </div>
+  </div>
+  <div class="header-pills">
+    <span class="pill live" id="health-pill">● CLUSTER LIVE</span>
+    <span class="pill" id="router-pill">Router: prefix-affinity</span>
+    <span class="pill"><a href="/metrics" target="_blank">/metrics (Prometheus)</a></span>
+    <span class="pill"><a href="/docs" target="_blank">/docs (OpenAPI)</a></span>
+  </div>
+</header>
+
+<main>
+  <!-- Top Telemetry KPI Strip -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="label">KV Cache Reuse</div>
+      <div class="val" id="kpi-reuse" style="color:var(--emerald)">0.0%</div>
+      <div class="hint" id="kpi-hbm-hit">HBM Hit: 0.0%</div>
+    </div>
+    <div class="kpi">
+      <div class="label">P95 Agent JCT</div>
+      <div class="val" id="kpi-jct" style="color:var(--accent)">0.0 ms</div>
+      <div class="hint" id="kpi-jobs">Jobs: 0 completed</div>
+    </div>
+    <div class="kpi">
+      <div class="label">P95 Turn TTFT</div>
+      <div class="val" id="kpi-ttft" style="color:var(--cyan)">0.0 ms</div>
+      <div class="hint" id="kpi-turns">Turns: 0</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Jump-Forward Saved</div>
+      <div class="val" id="kpi-jf" style="color:var(--lime)">0 steps</div>
+      <div class="hint">Zero-overhead JSON FSM</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Branches Pruned</div>
+      <div class="val" id="kpi-pruned" style="color:var(--violet)">0</div>
+      <div class="hint" id="kpi-reclaimed">KV reclaimed: 0 blk</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Router Affinity Hit</div>
+      <div class="val" id="kpi-affinity" style="color:var(--amber)">0.0%</div>
+      <div class="hint" id="kpi-routed">Routed: 0 turns</div>
+    </div>
+  </section>
+
+  <!-- Row 1: Live Agent Playground + Multi-Worker HBM/Host Tier Heatmap -->
+  <section class="two-col">
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">Live Agent Execution Playground <span class="tag">Real Sandboxed Tools + KV Lease</span></div>
+        <select id="agent-mode" style="width:170px">
+          <option value="react">ReAct Tool Loop</option>
+          <option value="parallel_dag">Parallel Fan-Out DAG</option>
+          <option value="bon_pruned">Best-of-N + Pruner</option>
+        </select>
+      </div>
+      <textarea id="agent-prompt">Compare Colab T4 vs L4 PCIe KV offload bandwidth using sql_query and run sandbox_test verification.</textarea>
+      <div class="btn-row">
+        <button class="primary" id="btn-run-agent" onclick="runLiveAgent()">▶ Execute Agent Job</button>
+        <button onclick="presetRun('react', 'Compute latency savings with python_math and run pytest sandbox_test.')">Preset: ReAct Coding</button>
+        <button onclick="presetRun('parallel_dag', 'Parallel research across GPU SQL telemetry, architecture docs, and sandbox tests.')">Preset: Parallel DAG</button>
+        <button onclick="presetRun('bon_pruned', 'Run Best-of-N verification and prune failing trajectories early.')">Preset: BoN Pruning</button>
+      </div>
+      <div id="agent-summary" class="code-line" style="color:#a7f3d0">Ready. Launch an Agent job to watch Prefix Routing, Jump-Forward JSON decoding, and Tool-RTT KV Leasing live.</div>
+      <div class="steps-list" id="agent-steps"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">Multi-Worker Physical KV Pool Heatmap <span class="tag">HBM + Tier-2 Host DRAM</span></div>
+        <button onclick="refreshCluster()">↻ Refresh</button>
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--emerald)"></i>HBM Active</span>
+        <span><i class="dot" style="background:var(--cyan)"></i>HBM Pinned (Lease)</span>
+        <span><i class="dot" style="background:#3b82f6"></i>HBM Cached</span>
+        <span><i class="dot" style="background:var(--amber)"></i>Offloading D2H</span>
+        <span><i class="dot" style="background:var(--violet)"></i>Host Pinned (T2)</span>
+        <span><i class="dot" style="background:var(--lime)"></i>Prefetching H2D</span>
+      </div>
+      <div class="workers-grid" id="workers-grid"></div>
+      <div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:5px;font-weight:600">LIVE RADIX PREFIX INDEX (Top Shared Blocks)</div>
+        <div id="radix-preview" class="code-line" style="max-height:110px;overflow-y:auto;white-space:pre;color:#cbd5e1">No prefix blocks allocated yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 2: Perfetto-style Trace Waterfall -->
+  <section class="card">
+    <div class="card-header">
+      <div class="card-title">Agent Execution Waterfall Timeline <span class="tag">Prefill · Decode · Jump-Forward · Tool RTT · Async DMA</span></div>
+      <div class="btn-row">
+        <select id="trace-job-select" style="width:230px" onchange="loadSelectedTrace()"></select>
+        <button onclick="exportChromeTrace()">⬇ Export Chrome Trace JSON</button>
+      </div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#38bdf8"></i>PREFILL</span>
+      <span><i class="dot" style="background:#f43f5e"></i>KV_RECOMPUTE</span>
+      <span><i class="dot" style="background:#10b981"></i>DECODE</span>
+      <span><i class="dot" style="background:#84cc16"></i>JUMP_FORWARD</span>
+      <span><i class="dot" style="background:#f59e0b"></i>TOOL_WAIT</span>
+      <span><i class="dot" style="background:#a855f7"></i>KV_OFFLOAD_DMA</span>
+      <span><i class="dot" style="background:#22d3ee"></i>KV_PREFETCH_DMA</span>
+      <span><i class="dot" style="background:#fb7185"></i>BRANCH_PRUNED</span>
+    </div>
+    <div class="waterfall-wrap" id="waterfall">Run an Agent job to inspect per-turn spans, Tool-RTT windows, and async D2H/H2D DMA overlap.</div>
+  </section>
+
+  <!-- Row 3: 1-Click 5-Policy Ablation Benchmark Suite -->
+  <section class="card">
+    <div class="card-header">
+      <div class="card-title">5-Policy Ablation Matrix Benchmark <span class="tag">EVICT vs PIN_ALL vs LRU_OFFLOAD vs KESTREL</span></div>
+      <div class="btn-row">
+        <select id="bench-hw" style="width:185px">
+          <option value="colab-t4-qwen7b">Colab T4 · Qwen2.5-7B</option>
+          <option value="colab-l4-qwen7b">Colab L4 · Qwen2.5-7B</option>
+          <option value="rtx5070ti-qwen4b">RTX 5070 Ti · Qwen3-4B</option>
+          <option value="a100-80g-qwen32b">A100 80G · Qwen2.5-32B</option>
+        </select>
+        <button class="primary" id="btn-bench" onclick="runAblation()">⚡ Run Live 5-Policy Ablation</button>
+      </div>
+    </div>
+    <div id="bench-highlights" class="code-line" style="color:#fde68a">Click "Run Live 5-Policy Ablation" to execute identical ReAct + Parallel DAG + Best-of-N workloads across all 5 serving policies under HBM contention.</div>
+    <div style="overflow-x:auto">
+      <table id="bench-table">
+        <thead>
+          <tr>
+            <th>Policy</th>
+            <th>P95 JCT (ms)</th>
+            <th>P95 TTFT (ms)</th>
+            <th>KV Reuse</th>
+            <th>Recomputed Blk</th>
+            <th>Jump-Fwd Saved</th>
+            <th>Branches Pruned</th>
+          </tr>
+        </thead>
+        <tbody id="bench-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const SPAN_COLORS = {
+  prefill: '#38bdf8',
+  kv_recompute: '#f43f5e',
+  decode: '#10b981',
+  jump_forward: '#84cc16',
+  tool_wait: '#f59e0b',
+  kv_offload_dma: '#a855f7',
+  kv_prefetch_dma: '#22d3ee',
+  kv_reload_dma: '#fb923c',
+  queue_wait: '#64748b',
+  branch_pruned: '#fb7185',
+};
+
+let latestJobs = [];
+
+async function refreshCluster() {
+  const res = await fetch('/v1/cluster/status');
+  const data = await res.json();
+  const m = data.metrics;
+  const c = m.counters || {};
+  const h = m.histograms || {};
+  const d = m.derived || {};
+
+  document.getElementById('kpi-reuse').textContent = (d.kv_reuse_rate * 100).toFixed(1) + '%';
+  document.getElementById('kpi-hbm-hit').textContent = 'HBM Hit: ' + (d.hbm_hit_rate * 100).toFixed(1) + '%';
+  document.getElementById('kpi-jct').textContent = (h.agent_jct_ms ? h.agent_jct_ms.p95.toFixed(1) : '0.0') + ' ms';
+  document.getElementById('kpi-jobs').textContent = 'Jobs: ' + (c.agent_jobs_completed || 0) + ' completed';
+  document.getElementById('kpi-ttft').textContent = (h.ttft_ms ? h.ttft_ms.p95.toFixed(1) : '0.0') + ' ms';
+  document.getElementById('kpi-turns').textContent = 'Turns: ' + (c.turns_completed || 0);
+  document.getElementById('kpi-jf').textContent = (c.jump_forward_steps_saved || 0) + ' steps';
+  document.getElementById('kpi-pruned').textContent = String(c.branches_pruned || 0);
+  document.getElementById('kpi-reclaimed').textContent = 'KV reclaimed: ' + (c.kv_blocks_reclaimed_by_pruning || 0) + ' blk';
+  document.getElementById('kpi-affinity').textContent = (data.router.affinity_hit_rate * 100).toFixed(1) + '%';
+  document.getElementById('kpi-routed').textContent = 'Routed: ' + data.router.total_routed + ' turns';
+  document.getElementById('router-pill').textContent = 'Router: ' + data.router.strategy;
+
+  // Render worker heatmaps
+  const grid = document.getElementById('workers-grid');
+  grid.innerHTML = data.workers.map(w => {
+    const hm = (data.heatmaps[w.worker_id]?.hbm || []).slice(0, 96);
+    const cells = hm.map(st => `<div class="slot ${st}" title="${st}"></div>`).join('');
+    return `
+      <div class="worker-box">
+        <div class="worker-head">
+          <strong>${w.worker_id}</strong>
+          <span style="color:var(--accent)">HBM ${(w.hbm_utilization*100).toFixed(0)}% · T2 ${(w.host_utilization*100).toFixed(0)}%</span>
+        </div>
+        <div class="slot-grid">${cells}</div>
+        <div style="font-family:var(--mono);font-size:11px;color:var(--muted)">
+          Used: ${w.hbm_used_blocks}/${w.hbm_capacity} HBM · ${w.host_used_blocks}/${w.host_capacity} Host · Leases: ${w.active_leases}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  // Render Radix tree summary
+  const allNodes = [];
+  for (const [wid, nodes] of Object.entries(data.radix_trees || {})) {
+    for (const n of nodes.slice(0, 8)) {
+      allNodes.push(`${wid} | blk#${n.block_id} hash=${n.prefix_hash} <- ${n.parent_hash} | tier=${n.tier} | hits=${n.reuse_hits} | ref=${n.ref_count}`);
+    }
+  }
+  document.getElementById('radix-preview').textContent = allNodes.length ? allNodes.join('\n') : 'No prefix blocks allocated yet.';
+
+  // Update trace job selector
+  latestJobs = data.recent_jobs || [];
+  const sel = document.getElementById('trace-job-select');
+  const prev = sel.value;
+  sel.innerHTML = latestJobs.length
+    ? latestJobs.map(j => `<option value="${j.job_id}">${j.job_id} (${j.duration_ms.toFixed(0)}ms · ${j.span_count} spans)</option>`).join('')
+    : '<option value="">No traces yet</option>';
+  if (prev && latestJobs.some(j => j.job_id === prev)) {
+    sel.value = prev;
+  }
+  if (sel.value) await loadSelectedTrace();
+}
+
+function presetRun(mode, prompt) {
+  document.getElementById('agent-mode').value = mode;
+  document.getElementById('agent-prompt').value = prompt;
+  runLiveAgent();
+}
+
+async function runLiveAgent() {
+  const btn = document.getElementById('btn-run-agent');
+  btn.disabled = true;
+  btn.textContent = 'Running...';
+  try {
+    const prompt = document.getElementById('agent-prompt').value;
+    const mode = document.getElementById('agent-mode').value;
+    const res = await fetch('/v1/agent/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, mode, num_branches: 3 }),
+    });
+    const out = await res.json();
+    document.getElementById('agent-summary').textContent = out.final_answer;
+    const list = document.getElementById('agent-steps');
+    list.innerHTML = out.steps.map(s => {
+      const leaseTxt = s.lease_decision
+        ? `Lease: ${s.lease_decision.action} (J_pin=${s.lease_decision.costs.pin}, J_off=${s.lease_decision.costs.offload}, J_evict=${s.lease_decision.costs.evict})`
+        : 'Final Turn (KV Cached in Radix Tree)';
+      return `
+        <div class="step-item">
+          <div class="meta">
+            <span><strong>Turn ${s.turn_index}</strong> [${s.branch_id}]</span>
+            <span>Worker: <strong>${s.worker_id}</strong></span>
+            <span>HBM Hit: ${s.hbm_hit_blocks} blk</span>
+            <span>Jump-Fwd: -${s.jump_forward_steps_saved} steps</span>
+            <span>${s.turn_latency_ms.toFixed(1)} ms</span>
+          </div>
+          <div style="font-size:11.5px;color:#fcd34d">${leaseTxt}</div>
+          ${s.tool_call_json ? `<div class="code-line">FSM JSON: ${escapeHtml(s.tool_call_json)}</div>` : ''}
+          ${s.tool_result ? `<div class="code-line" style="color:#a7f3d0">Tool (${s.tool_result.elapsed_ms}ms, ok=${s.tool_result.ok}): ${escapeHtml(s.tool_result.output || s.tool_result.error || '')}</div>` : ''}
+        </div>
+      `;
+    }).join('');
+    await refreshCluster();
+    document.getElementById('trace-job-select').value = out.job_id;
+    await loadSelectedTrace();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Execute Agent Job';
+  }
+}
+
+async function loadSelectedTrace() {
+  const jobId = document.getElementById('trace-job-select').value;
+  if (!jobId) return;
+  const res = await fetch(`/v1/traces?job_id=${encodeURIComponent(jobId)}&limit=300`);
+  const data = await res.json();
+  const spans = data.spans || [];
+  const wrap = document.getElementById('waterfall');
+  if (!spans.length) {
+    wrap.textContent = 'No spans for selected job.';
+    return;
+  }
+  const minT = Math.min(...spans.map(s => s.start_ms));
+  const maxT = Math.max(...spans.map(s => s.end_ms));
+  const total = Math.max(1.0, maxT - minT);
+
+  wrap.innerHTML = spans.map(s => {
+    const leftPct = ((s.start_ms - minT) / total) * 100;
+    const widthPct = Math.max(0.8, ((s.end_ms - s.start_ms) / total) * 100);
+    const color = SPAN_COLORS[s.kind] || '#38bdf8';
+    const label = `${s.worker_id} · ${s.kind} (t${s.turn_index})`;
+    const title = `${s.kind} | ${s.duration_ms} ms | ${JSON.stringify(s.metadata)}`;
+    return `
+      <div class="gantt-row">
+        <div class="gantt-label" title="${label}">${label}</div>
+        <div class="gantt-track">
+          <div class="gantt-bar" style="left:${leftPct}%;width:${widthPct}%;background:${color}" title="${escapeHtml(title)}">${s.duration_ms.toFixed(0)}ms</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function exportChromeTrace() {
+  const jobId = document.getElementById('trace-job-select').value;
+  if (!jobId) return;
+  window.open(`/v1/traces/${encodeURIComponent(jobId)}/chrome`, '_blank');
+}
+
+async function runAblation() {
+  const btn = document.getElementById('btn-bench');
+  btn.disabled = true;
+  btn.textContent = 'Running 5 Policies...';
+  try {
+    const hw = document.getElementById('bench-hw').value;
+    const res = await fetch('/v1/benchmark/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scale: 'fast', hardware_profile: hw, hbm_blocks: 140, host_blocks: 1024 }),
+    });
+    const out = await res.json();
+    const hi = out.highlights;
+    document.getElementById('bench-highlights').textContent =
+      `[${out.hardware_profile} | ${out.num_jobs} mixed jobs | ${out.hbm_blocks} HBM blocks] ` +
+      `KESTREL (Full) vs EVICT+FCFS -> P95 JCT: ${hi.p95_jct_speedup_vs_evict}x faster | ` +
+      `P95 TTFT: ${hi.p95_ttft_speedup_vs_evict}x faster | KV Recompute Reduction: -${hi.kv_recompute_reduction_pct}%`;
+
+    const maxJct = Math.max(...out.policies.map(p => p.jct_p95_ms), 1);
+    const tbody = document.getElementById('bench-tbody');
+    tbody.innerHTML = out.policies.map((p, idx) => `
+      <tr class="${idx === out.policies.length - 1 ? 'highlight-row' : ''}">
+        <td><strong>${p.label}</strong></td>
+        <td>
+          ${p.jct_p95_ms.toFixed(1)}
+          <div class="bar-bg"><div class="bar-fill" style="width:${(p.jct_p95_ms/maxJct)*100}%"></div></div>
+        </td>
+        <td>${p.ttft_p95_ms.toFixed(1)}</td>
+        <td style="color:var(--emerald)">${(p.kv_reuse_rate*100).toFixed(1)}%</td>
+        <td>${p.kv_blocks_recomputed}</td>
+        <td style="color:var(--lime)">${p.jump_forward_steps_saved}</td>
+        <td style="color:var(--violet)">${p.branches_pruned}</td>
+      </tr>
+    `).join('');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '⚡ Run Live 5-Policy Ablation';
+  }
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+refreshCluster();
+</script>
+</body>
+</html>

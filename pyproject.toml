@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel-serve"
+version = "0.1.0"
+description = "Kestrel: Tool-RTT-Aware Agentic LLM Inference Engine with Tiered KV-Lease Management, Critical-Path DAG Scheduling, Jump-Forward Constrained Decoding, and Prefix-Affinity Multi-Worker Routing"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "6Riemann9" }]
+keywords = [
+    "llm-inference",
+    "ai-infra",
+    "agent-runtime",
+    "kv-cache",
+    "radix-attention",
+    "paged-attention",
+    "constrained-decoding",
+    "continuous-batching",
+    "speculative-pruning",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.8.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.4.0",
+    "transformers>=4.46.0",
+    "accelerate>=0.34.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.27.0",
+    "matplotlib>=3.9.0",
+    "nbformat>=5.10.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+kestrel = "kestrel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"kestrel.server" = ["static/*.html", "static/*.css", "static/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

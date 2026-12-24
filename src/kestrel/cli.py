@@ -1,0 +1,86 @@
+"""Kestrel command-line interface (`kestrel serve`, `kestrel bench`, `kestrel demo`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+
+import uvicorn
+
+from kestrel.agent.dag_runtime import AgentClusterRuntime
+from kestrel.server.app import create_app, run_policy_ablation_matrix
+
+
+def _cmd_serve(args: argparse.Namespace) -> None:
+    app = create_app(
+        num_workers=args.workers,
+        hardware_name=args.hardware,
+        hbm_blocks_per_worker=args.hbm_blocks,
+    )
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+def _cmd_bench(args: argparse.Namespace) -> None:
+    out = run_policy_ablation_matrix(
+        scale=args.scale,
+        hardware_name=args.hardware,
+        hbm_blocks=args.hbm_blocks,
+        host_blocks=args.host_blocks,
+    )
+    print(json.dumps(out, indent=2))
+
+
+def _cmd_demo(args: argparse.Namespace) -> None:
+    async def _run() -> None:
+        cluster = AgentClusterRuntime(num_workers=3, simulated_io_scale=0.15)
+        for mode, prompt in [
+            ("react", "Check T4 vs L4 PCIe bandwidth with sql_query and run sandbox_test."),
+            ("parallel_dag", "Parallel research across SQL telemetry, Kestrel docs, and unit tests."),
+            ("bon_pruned", "Run Best-of-N verification and prune dominated branches."),
+        ]:
+            res = await cluster.run_agent(prompt, mode=mode, num_branches=3)
+            print(f"\n=== [{mode.upper()}] {res.job_id} ===")
+            print(res.final_answer)
+            for st in res.steps:
+                lease = st.lease_decision["action"] if st.lease_decision else "radix_cached"
+                print(
+                    f"  Turn {st.turn_index} ({st.branch_id}) -> {st.worker_id} | "
+                    f"HBM hit={st.hbm_hit_blocks} | JF saved={st.jump_forward_steps_saved} | "
+                    f"lease={lease}"
+                )
+
+    asyncio.run(_run())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="kestrel",
+        description="Kestrel: Tool-RTT-Aware Agentic LLM Inference Runtime",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Start Kestrel FastAPI server & Telemetry Control Room")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8080)
+    p_serve.add_argument("--workers", type=int, default=3)
+    p_serve.add_argument("--hardware", default="colab-t4-qwen7b")
+    p_serve.add_argument("--hbm-blocks", type=int, default=96)
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_bench = sub.add_parser("bench", help="Run 5-Policy Ablation Matrix benchmark")
+    p_bench.add_argument("--scale", choices=["fast", "standard"], default="standard")
+    p_bench.add_argument("--hardware", default="colab-t4-qwen7b")
+    p_bench.add_argument("--hbm-blocks", type=int, default=140)
+    p_bench.add_argument("--host-blocks", type=int, default=1024)
+    p_bench.set_defaults(func=_cmd_bench)
+
+    p_demo = sub.add_parser("demo", help="Run interactive CLI walkthrough of ReAct, DAG, and BoN Pruning")
+    p_demo.set_defaults(func=_cmd_demo)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
