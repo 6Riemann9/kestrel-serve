@@ -33,6 +33,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from kestrel.config import HardwareProfile
+from kestrel.decoding.constrained_decoder import ConstrainedDecoder
 from kestrel.decoding.tokenizer import HFTokenizerAdapter
 from kestrel.engine.hardware_profile import save_hardware_profile
 from kestrel.engine.paged_qwen import KestrelOOMError, KestrelPagedQwenEngine
@@ -181,13 +182,23 @@ def render_cuda_timeline_from_trace(trace_path: Path, out_png: Path, title_suffi
     ax.invert_yaxis()
     ax.set_xlabel("GPU Wall-Clock Time (ms) — Captured Directly via torch.profiler (CUDA Activities)")
     ax.set_title(
-        f"Real CUDA Dual-Stream Overlap Timeline{title_suffix}\n"
+        f"Real CUDA 3-Stream Overlap Timeline{title_suffix}\n"
         f"Compute Active: {total_compute_ms:.2f} ms | Async DMA (D2H+H2D): {total_dma_ms:.2f} ms | "
-        f"True GPU Stream Overlap: {overlap_ms:.2f} ms ({min(100.0, overlap_pct):.1f}%)",
+        f"True Compute||DMA Overlap: {overlap_ms:.2f} ms ({min(100.0, overlap_pct):.1f}%)",
         fontsize=11.5,
         fontweight="bold",
         pad=10,
     )
+    # Add color legend for kernel vs PagedAttention vs D2H vs H2D
+    from matplotlib.patches import Patch
+
+    legend_handles = [
+        Patch(facecolor="#10b981", label="Qwen2.5 GEMM / Norm / MLP Kernels"),
+        Patch(facecolor="#a855f7", label="Triton PagedAttention Kernels"),
+        Patch(facecolor="#f59e0b", label="Async PCIe D2H Offload (d2h_stream)"),
+        Patch(facecolor="#38bdf8", label="Async PCIe H2D Prefetch (h2d_stream)"),
+    ]
+    ax.legend(handles=legend_handles, loc="lower right", fontsize=8.3, facecolor="#0d1117", edgecolor="#30363d", ncol=2)
     ax.grid(axis="x", color="#21262d", linestyle="--", linewidth=0.7)
     fig.tight_layout()
     fig.savefig(out_png, bbox_inches="tight")
@@ -595,14 +606,16 @@ def run_all_gpu_benchmarks(
     )
 
     # ------------------------------------------------------------------
-    # Experiment C: Real `torch.profiler` Dual-Stream Overlap Capture
+    # Experiment C: Real `torch.profiler` 3-Stream Overlap Capture
+    # (Compute Stream || d2h_stream || h2d_stream)
     # ------------------------------------------------------------------
-    # Prepare 3 concurrent 2048-tok sequences:
-    #   - "prof-active": runs real Qwen2.5 PagedAttention decode & prefill on Compute Stream
-    #   - "prof-offload": runs coalesced async D2H offload on d2h_stream
-    #   - "prof-prefetch": runs coalesced async H2D prefetch on h2d_stream
-    engine.prefill_sequence("prof-active", all_ids[:2048])
-    engine.prefill_sequence("prof-offload", all_ids[100:2148])
+    # Prepare 2 paused 2048-tok sequences (128 blocks = 56 MB each) + warm up Triton kernels first
+    # so the profiler captures true steady-state GPU execution without cold JIT compilation noise.
+    engine.prefill_sequence("prof-warm", all_ids[:1024])
+    _ = engine.decode_step("prof-warm", tool_delta_ids[0])
+    engine.release_sequence("prof-warm")
+
+    engine.prefill_sequence("prof-offload", all_ids[100:2148])  # records its own last_compute_event
     engine.prefill_sequence("prof-prefetch", all_ids[200:2248])
     engine.offload_sequence_async("prof-prefetch")
     engine.finish_offload_and_free_hbm("prof-prefetch", synchronize=True)
@@ -617,13 +630,18 @@ def run_all_gpu_benchmarks(
         ],
         record_shapes=False,
     ) as prof:
-        # Launch async D2H + async H2D concurrently with real Qwen2.5 compute on default stream!
+        # 1) Queue heavy real Qwen2.5 1024-tok prefill (~240ms of GPU Compute on Compute Stream)
+        #    CPU dispatch returns asynchronously in ~2ms while GPU SMs stay 100% busy!
+        _ = engine.prefill_sequence("prof-active", all_ids[300:1324])
+        # 2) Immediately launch async D2H (Stream d2h) & async H2D (Stream h2d) while Compute Stream
+        #    is STILL crunching through all 28 Qwen2.5 layers on the GPU! Because prof-offload waits
+        #    ONLY on its own completed `last_compute_event`, all 3 CUDA streams execute in parallel!
         d2h_tid = engine.offload_sequence_async("prof-offload")
         h2d_tid = engine.prefetch_sequence_async("prof-prefetch")
-        # Run 3 real PagedAttention decode steps + 1 delta prefill on Compute Stream while DMA runs
-        for step_tok in tool_delta_ids[:4]:
-            _ = engine.decode_step("prof-active", step_tok)
+        # 3) Queue a second concurrent delta prefill + decode steps on Compute Stream
         _ = engine.append_and_prefill("prof-active", tool_delta_ids)
+        for step_tok in tool_delta_ids[:3]:
+            _ = engine.decode_step("prof-active", step_tok)
         engine.offloader.synchronize_batch(d2h_tid)
         engine.offloader.synchronize_batch(h2d_tid)
         torch.cuda.synchronize()
@@ -643,7 +661,7 @@ def run_all_gpu_benchmarks(
     )
 
     # ------------------------------------------------------------------
-    # Experiment D: Real Qwen2.5 Jump-Forward Wall-Clock Speedup
+    # Experiment D: Real Qwen2.5 Jump-Forward Wall-Clock Speedup (Cached Schema FSM)
     # ------------------------------------------------------------------
     tool_schemas = {
         "agent_tool_call": {
@@ -680,13 +698,20 @@ def run_all_gpu_benchmarks(
 
     jf_gpu_rows: list[dict[str, Any]] = []
     for name, schema in tool_schemas.items():
-        # Warmup compilation & DFA mask cache once
-        _ = engine.generate_constrained("jf-warm", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=True)
+        # Compile & warm schema FSM mask cache once (standard serving practice)
+        dec = ConstrainedDecoder(schema, adapter)
+        _ = engine.generate_constrained(
+            "jf-warm", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=False, decoder=dec
+        )
         engine.release_sequence("jf-warm")
 
-        std = engine.generate_constrained("jf-std", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=False)
+        std = engine.generate_constrained(
+            "jf-std", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=False, decoder=dec
+        )
         engine.release_sequence("jf-std")
-        jf = engine.generate_constrained("jf-opt", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=True)
+        jf = engine.generate_constrained(
+            "jf-opt", jf_prompt_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=True, decoder=dec
+        )
         engine.release_sequence("jf-opt")
 
         jsonschema.validate(instance=json.loads(std.output_text), schema=schema)

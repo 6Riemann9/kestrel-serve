@@ -472,6 +472,7 @@ def paged_attention_prefill(
     *,
     scale: float | None = None,
     use_triton: bool = True,
+    max_q_len: int | None = None,
 ) -> torch.Tensor:
     """Variable-length causal PagedAttention for Prefill, Prefix-Cached Resume, and Jump-Forward.
 
@@ -505,10 +506,12 @@ def paged_attention_prefill(
             out = torch.empty_like(q)
             block_m = 16
             block_d = max(16, _next_pow2(head_dim))
-            max_q_len = int(query_lens.max().item()) if num_seqs > 0 else 0
-            if max_q_len == 0:
+            resolved_max_q = max_q_len if max_q_len is not None else (
+                int(query_lens.max().item()) if num_seqs > 0 else 0
+            )
+            if resolved_max_q == 0:
                 return out
-            grid = (num_seqs, num_heads, (max_q_len + block_m - 1) // block_m)
+            grid = (num_seqs, num_heads, (resolved_max_q + block_m - 1) // block_m)
             _paged_attention_prefill_kernel[grid](
                 q,
                 k_cache,

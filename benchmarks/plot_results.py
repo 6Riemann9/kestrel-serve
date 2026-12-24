@@ -140,9 +140,10 @@ def plot_component_attribution(data: dict, out_path: Path) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(s_names, fontsize=9.5)
     ax.set_ylabel("PyTorch Model Forward Calls")
-    ax.set_title("B. Real PyTorch Constrained Tool-Call Forward-Call Reduction\n(100% JSON Schema Valid)")
+    ax.set_ylim(0, max(std_calls) * 1.28)
+    ax.set_title("B. Real PagedAttention Qwen2 Jump-Forward Forward-Call Reduction\n(100% JSON Schema Valid)")
     ax.grid(axis="y", alpha=0.6)
-    ax.legend(facecolor="#0d1117", edgecolor="#30363d")
+    ax.legend(loc="upper right", facecolor="#0d1117", edgecolor="#30363d")
     for idx, (r, bar) in enumerate(zip(jf_rows, b2)):
         ax.text(
             bar.get_x() + bar.get_width() / 2,
@@ -164,10 +165,15 @@ def plot_router_comparison(data: dict, out_path: Path) -> None:
     """2-panel figure comparing 4 multi-worker routing strategies under hotspot skew."""
     _apply_style()
     rows = data["exp3_cluster_routing"]["strategies"]
-    labels = [r["label"] for r in rows]
+    labels = [
+        r["label"]
+        .replace("Consistent-Hash (Prefix)", "Consistent-Hash\n(Prefix)")
+        .replace("Kestrel Prefix-Affinity", "Kestrel\nPrefix-Affinity")
+        for r in rows
+    ]
     colors = ["#64748b", "#f59e0b", "#a855f7", "#10b981"]
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.4), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.6), dpi=180)
 
     # Panel A: Mean & P95 Turn Latency
     ax = axes[0]
@@ -180,9 +186,10 @@ def plot_router_comparison(data: dict, out_path: Path) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel("Latency (ms) — Lower is Better")
+    ax.set_ylim(0, max(p95s) * 1.16)
     ax.set_title("A. 4 Real Worker Engines Turn Latency (Skewed Prefix Traffic)")
     ax.grid(axis="y", alpha=0.6)
-    ax.legend(facecolor="#0d1117", edgecolor="#30363d")
+    ax.legend(loc="upper left", facecolor="#0d1117", edgecolor="#30363d")
     for xi, m, p in zip(x, means, p95s):
         ax.text(xi - w / 2, m + max(p95s) * 0.02, f"{m:.0f}", ha="center", fontsize=8.5, fontweight="bold")
         ax.text(xi + w / 2, p + max(p95s) * 0.02, f"{p:.0f}", ha="center", fontsize=8.5, fontweight="bold")
@@ -191,19 +198,21 @@ def plot_router_comparison(data: dict, out_path: Path) -> None:
     ax = axes[1]
     hits = [r["prefix_block_hit_rate"] * 100.0 for r in rows]
     imb = [r["load_imbalance_ratio"] for r in rows]
-    bars = ax.bar(x, hits, width=0.55, color=colors)
+    bars = ax.bar(x, hits, width=0.52, color=colors)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel("Prefix Block Hit Rate (%)")
-    ax.set_ylim(0, 108)
+    ax.set_ylim(0, 118)
     ax.set_title("B. Prefix Cache Hit Rate vs Worker Load Imbalance Ratio")
     ax.grid(axis="y", alpha=0.6)
     for bar, h in zip(bars, hits):
-        ax.text(bar.get_x() + bar.get_width() / 2, h + 2.0, f"{h:.1f}%", ha="center", fontsize=8.8, fontweight="bold")
+        ax.text(bar.get_x() + bar.get_width() / 2, h - 7.5, f"{h:.1f}%", ha="center", fontsize=8.8, fontweight="bold", color="#ffffff")
     ax2 = ax.twinx()
     ax2.plot(x, imb, color="#fde047", marker="D", linewidth=2.2, markersize=6.5, label="Max/Min Load Ratio")
+    ax2.set_ylim(-4, max(imb) * 1.18)
     ax2.set_ylabel("Load Imbalance (Max / Min Turns)", color="#fde047")
     ax2.tick_params(axis="y", colors="#fde047")
+    ax2.legend(loc="upper left", facecolor="#0d1117", edgecolor="#30363d")
 
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")

@@ -227,14 +227,22 @@ class CUDAPagedKVOffloader:
         hbm_slots: list[int],
         host_slots: list[int],
         compute_stream: Any | None = None,
+        ready_event: Any | None = None,
     ) -> PendingBatchDMATransfer:
-        """Submit coalesced non-blocking D2H DMA transfers for a sequence's physical KV blocks."""
+        """Submit coalesced non-blocking D2H DMA transfers for a sequence's physical KV blocks.
+
+        When ``ready_event`` (recorded when this specific sequence finished computing) is supplied,
+        ``d2h_stream`` waits ONLY on that sequence's producer kernels — never serializing behind
+        unrelated concurrent sequences currently executing on the compute stream.
+        """
         if len(hbm_slots) != len(host_slots):
             raise ValueError("hbm_slots and host_slots must have equal length")
         runs = _coalesce_slot_runs(hbm_slots, host_slots)
         with _prof_ctx("kestrel_d2h_offload_batch"):
             if self.is_cuda and self.d2h_stream is not None:
-                if compute_stream is not None:
+                if ready_event is not None:
+                    self.d2h_stream.wait_event(ready_event)
+                elif compute_stream is not None:
                     ready_ev = torch.cuda.Event()
                     ready_ev.record(compute_stream)
                     self.d2h_stream.wait_event(ready_ev)

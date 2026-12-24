@@ -80,6 +80,7 @@ class PagedSequenceState:
     tier: str = "empty"  # empty | hbm_active | offloading | host_pinned | prefetching | evicted
     pending_d2h_tid: int | None = None
     pending_h2d_tid: int | None = None
+    last_compute_event: Any | None = None
 
     @property
     def context_len(self) -> int:
@@ -285,6 +286,7 @@ class KestrelPagedQwenEngine:
         is_decode: bool,
         query_starts: torch.Tensor | None = None,
         query_lens: torch.Tensor | None = None,
+        max_q_len: int | None = None,
         return_last_only: bool = True,
     ) -> torch.Tensor:
         """Run all Qwen2 transformer layers directly against ``self.offloader.hbm_pool``."""
@@ -335,6 +337,7 @@ class KestrelPagedQwenEngine:
                         query_lens,
                         scale=self.scale,
                         use_triton=self.use_triton,
+                        max_q_len=max_q_len,
                     )
 
                 attn_out = attn_out.reshape(total_tokens, self.num_heads * self.head_dim)
@@ -380,7 +383,7 @@ class KestrelPagedQwenEngine:
         q_starts = torch.tensor([0], dtype=torch.int32, device=self.device)
         q_lens = torch.tensor([len(token_ids)], dtype=torch.int32, device=self.device)
 
-        return self._forward_packed(
+        out = self._forward_packed(
             inp,
             pos,
             slot_map,
@@ -389,8 +392,14 @@ class KestrelPagedQwenEngine:
             is_decode=False,
             query_starts=q_starts,
             query_lens=q_lens,
+            max_q_len=len(token_ids),
             return_last_only=not return_all_logits,
         )
+        if self.offloader.is_cuda:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self.device))
+            state.last_compute_event = ev
+        return out
 
     @torch.no_grad()
     def append_and_prefill(
@@ -433,7 +442,7 @@ class KestrelPagedQwenEngine:
         q_starts = torch.tensor([0], dtype=torch.int32, device=self.device)
         q_lens = torch.tensor([len(new_token_ids)], dtype=torch.int32, device=self.device)
 
-        return self._forward_packed(
+        out = self._forward_packed(
             inp,
             pos,
             slot_map,
@@ -442,8 +451,14 @@ class KestrelPagedQwenEngine:
             is_decode=False,
             query_starts=q_starts,
             query_lens=q_lens,
+            max_q_len=len(new_token_ids),
             return_last_only=not return_all_logits,
         )
+        if self.offloader.is_cuda:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self.device))
+            state.last_compute_event = ev
+        return out
 
     @torch.no_grad()
     def decode_step(self, seq_id: str, next_token_id: int) -> torch.Tensor:
@@ -487,7 +502,7 @@ class KestrelPagedQwenEngine:
         bt_t = torch.tensor(padded_bt, dtype=torch.int32, device=self.device)
         ctx_t = torch.tensor(ctx_lens, dtype=torch.int32, device=self.device)
 
-        return self._forward_packed(
+        out = self._forward_packed(
             inp,
             pos_t,
             slot_t,
@@ -495,6 +510,12 @@ class KestrelPagedQwenEngine:
             ctx_t,
             is_decode=True,
         )
+        if self.offloader.is_cuda:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self.device))
+            for sid in seq_ids:
+                self._sequences[sid].last_compute_event = ev
+        return out
 
     # ------------------------------------------------------------------
     # Tool-Pause Dual-Stream Async KV Offload, HBM Free & Predictive Prefetch
@@ -517,12 +538,17 @@ class KestrelPagedQwenEngine:
 
         tid = self._next_transfer_id
         self._next_transfer_id += 1
-        compute_stream = torch.cuda.current_stream(self.device) if self.offloader.is_cuda else None
+        compute_stream = (
+            torch.cuda.current_stream(self.device)
+            if (self.offloader.is_cuda and state.last_compute_event is None)
+            else None
+        )
         self.offloader.offload_blocks_async(
             tid,
             state.hbm_block_table,
             state.host_block_table,
             compute_stream=compute_stream,
+            ready_event=state.last_compute_event,
         )
         state.pending_d2h_tid = tid
         state.tier = "offloading"
