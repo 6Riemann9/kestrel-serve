@@ -23,7 +23,7 @@ from kestrel.config import EngineConfig, LeasePolicyMode
 from kestrel.decoding.constrained_decoder import ConstrainedDecoder
 from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
 from kestrel.engine.scheduler import AgentTurnRequest, CriticalPathDAGScheduler
-from kestrel.kv.lease_manager import KVLeaseManager, LeaseAction, LeaseDecision
+from kestrel.kv.lease_manager import KVLeaseManager, LeaseDecision
 from kestrel.kv.radix_pool import PagedRadixKVPool
 from kestrel.kv.tool_latency import ToolLatencyEstimator
 from kestrel.telemetry.metrics import MetricsRegistry
@@ -206,7 +206,7 @@ class KestrelWorkerEngine:
                         if in_free_span_steps >= 6:
                             chosen_ch = '"'
                         else:
-                            chosen_ch = next((c for c in "query01" if c in edges), sorted(edges)[0])
+                            chosen_ch = next((c for c in "query01" if c in edges), min(edges))
                     elif any(c in edges for c in (",", "}", "]")) and any(c.isdigit() for c in edges):
                         if in_free_span_steps >= 3:
                             chosen_ch = next(c for c in (",", "}", "]") if c in edges)
@@ -214,7 +214,7 @@ class KestrelWorkerEngine:
                             chosen_ch = next(c for c in "2501" if c in edges)
                     else:
                         # Enum / boolean / key start: pick lexicographically first valid branch
-                        chosen_ch = sorted(edges)[0]
+                        chosen_ch = min(edges)
 
                     nxt = decoder.dfa.step_char(state, chosen_ch)
                     if nxt is None:
@@ -229,7 +229,7 @@ class KestrelWorkerEngine:
 
             ratio, jf_events = cached
 
-        saved_tokens = min(decode_tokens - 2, max(0, int(round(decode_tokens * ratio))))
+        saved_tokens = min(decode_tokens - 2, max(0, round(decode_tokens * ratio)))
         # Each Jump-Forward span still requires 1 batched prefill forward call (charged in iter_ms),
         # so the net serial decode steps eliminated is saved_tokens - jf_events (clamped >= 0).
         eff_events = min(jf_events, max(1, saved_tokens // 2)) if saved_tokens > 0 else 0

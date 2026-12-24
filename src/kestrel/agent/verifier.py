@@ -26,7 +26,7 @@ class HeuristicStepVerifier:
             try:
                 json.loads(stripped)
                 score += 0.20
-            except Exception:
+            except json.JSONDecodeError:
                 score -= 0.15
         if len(stripped) >= 24:
             score += 0.10

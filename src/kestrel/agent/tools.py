@@ -15,8 +15,9 @@ import operator
 import re
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 
 @dataclass
@@ -276,7 +277,7 @@ class ToolRegistry:
                 output=output,
                 elapsed_ms=elapsed_ms,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return ToolCallResult(
                 tool_name=tool_name,
@@ -285,7 +286,7 @@ class ToolRegistry:
                 elapsed_ms=elapsed_ms,
                 error=f"Tool {tool_name!r} timed out after {tool.timeout_s}s",
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return ToolCallResult(
                 tool_name=tool_name,

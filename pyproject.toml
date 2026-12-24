@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kestrel-serve"
 version = "0.1.0"
-description = "Kestrel: Tool-RTT-Aware Agentic LLM Inference Engine with Tiered KV-Lease Management, Critical-Path DAG Scheduling, Jump-Forward Constrained Decoding, and Prefix-Affinity Multi-Worker Routing"
+description = "Kestrel: Tool-RTT-Aware Tiered KV Offload & Triton PagedAttention Runtime for Multi-Turn Agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
@@ -38,6 +38,8 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "httpx>=0.27.0",
+    "jsonschema>=4.23.0",
+    "transformers>=4.46.0",
     "matplotlib>=3.9.0",
     "nbformat>=5.10.0",
     "ruff>=0.7.0",
