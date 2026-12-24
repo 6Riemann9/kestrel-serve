@@ -19,14 +19,15 @@ import copy
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from kestrel.agent.dag_runtime import AgentClusterRuntime
+from kestrel.agent.dag_runtime import AgentClusterRuntime, _make_guided_logit_fn
 from kestrel.config import (
     EngineConfig,
     KVPoolConfig,
@@ -190,21 +191,61 @@ def run_policy_ablation_matrix(
     }
 
 
+def _deterministic_schema_example(schema: dict[str, Any]) -> Any:
+    """Build a deterministic, readable valid instance for simulator-mode schema previews (no random noise!)."""
+    if schema.get("enum"):
+        return schema["enum"][0]
+    stype = schema.get("type", "string")
+    if stype == "object":
+        props = schema.get("properties", {})
+        required = list(schema.get("required", []))
+        keys = list(required) + [k for k in props if k not in required]
+        return {k: _deterministic_schema_example(props[k]) for k in keys if k in props}
+    if stype == "string":
+        max_len = int(schema.get("maxLength", 16))
+        return "kestrel_query"[: max(1, max_len)]
+    if stype == "integer":
+        return 10
+    if stype == "number":
+        return 0.95
+    if stype == "boolean":
+        return True
+    if stype == "array":
+        item_schema = schema.get("items", {"type": "string"})
+        return [_deterministic_schema_example(item_schema)]
+    return None
+
+
 def create_app(
     *,
     num_workers: int = 3,
     hardware_name: str = "colab-t4-qwen7b",
     hbm_blocks_per_worker: int = 96,
     simulated_io_scale: float = 0.35,
+    backend: str = "sim",
+    model_id: str | None = None,
+    device: str = "auto",
+    dtype: str = "auto",
+    host_blocks: int = 2048,
+    hf_runtime: Any | None = None,
 ) -> FastAPI:
-    """Create configured Kestrel FastAPI application instance."""
+    """Create configured Kestrel FastAPI application instance.
+
+    Supports two explicitly-labeled execution modes:
+    - ``backend="hf"``: Real PyTorch/HuggingFace PagedAttention runtime (``KestrelPagedQwenEngine``)
+      serving genuine ``Qwen2.5`` weights on GPU/CPU with real async KV offload & constrained decoding.
+    - ``backend="sim"``: Multi-worker discrete-event simulator & playground for CPU CI / scheduling demos.
+    """
+    if backend not in ("sim", "hf"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'sim' or 'hf'")
+
     hw = get_hardware_profile(hardware_name)
     cfg = EngineConfig(
         hardware=hw,
         kv_pool=KVPoolConfig(
             block_size=16,
             hbm_blocks=hbm_blocks_per_worker,
-            host_blocks=hbm_blocks_per_worker * 4,
+            host_blocks=max(host_blocks, hbm_blocks_per_worker * 4),
             kv_bytes_per_token=hw.kv_bytes_per_token,
         ),
         lease=LeasePolicyConfig(mode=LeasePolicyMode.KESTREL),
@@ -216,12 +257,29 @@ def create_app(
         simulated_io_scale=simulated_io_scale,
     )
 
+    live_hf: Any | None = hf_runtime
+    if backend == "hf" and live_hf is None:
+        from kestrel.engine.live_runtime import LiveHFPagedRuntime
+
+        live_hf = LiveHFPagedRuntime.from_pretrained(
+            model_id or "Qwen/Qwen2.5-1.5B-Instruct",
+            num_hbm_blocks=hbm_blocks_per_worker,
+            num_host_blocks=host_blocks,
+            device=device,
+            dtype=dtype,
+            simulated_io_scale=simulated_io_scale,
+        )
+
+    execution_mode = "hf_paged_runtime" if live_hf is not None else "simulator"
+
     app = FastAPI(
-        title="Kestrel Agentic Inference Engine",
-        version="0.1.0",
-        description="Tool-RTT-Aware Tiered KV-Lease Runtime, Critical-Path DAG Scheduler, Jump-Forward Decoder & Prefix-Affinity Cluster Router",
+        title="Kestrel Agentic Inference Runtime",
+        version="0.2.0",
+        description="Tool-RTT-Aware Tiered KV Offload & PagedAttention Runtime (+ Multi-Worker Scheduling Simulator)",
     )
     app.state.cluster = cluster
+    app.state.hf_runtime = live_hf
+    app.state.execution_mode = execution_mode
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard_index() -> HTMLResponse:
@@ -232,15 +290,26 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
-            "workers": len(cluster.workers),
+            "execution_mode": execution_mode,
+            "workers": 1 if live_hf is not None else len(cluster.workers),
             "hardware": hw.name,
-            "version": "0.1.0",
+            "version": "0.2.0",
         }
+        if live_hf is not None:
+            payload["model_id"] = live_hf.model_id
+            payload["device"] = str(live_hf.engine.device)
+            payload["used_triton"] = live_hf.engine.use_triton
+        return payload
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def prometheus_metrics() -> PlainTextResponse:
+        if live_hf is not None:
+            return PlainTextResponse(
+                content=live_hf.metrics.render_prometheus(),
+                media_type="text/plain; version=0.0.4",
+            )
         cluster.sync_router_directory()
         return PlainTextResponse(
             content=cluster.metrics.render_prometheus(),
@@ -249,47 +318,90 @@ def create_app(
 
     @app.get("/v1/cluster/status")
     async def cluster_status() -> dict[str, Any]:
-        return cluster.cluster_status()
+        if live_hf is not None:
+            return live_hf.status_snapshot()
+        snap = cluster.cluster_status()
+        snap["execution_mode"] = "simulator"
+        return snap
 
     @app.get("/v1/traces")
     async def list_traces(
         job_id: str | None = Query(default=None),
         limit: int = Query(default=300, ge=1, le=2000),
     ) -> dict[str, Any]:
+        tracer = live_hf.tracer if live_hf is not None else cluster.tracer
         return {
-            "jobs": cluster.tracer.recent_jobs(limit=25),
-            "spans": cluster.tracer.get_spans(job_id=job_id, limit=limit),
+            "execution_mode": execution_mode,
+            "jobs": tracer.recent_jobs(limit=25),
+            "spans": tracer.get_spans(job_id=job_id, limit=limit),
         }
 
     @app.get("/v1/traces/{job_id}/chrome")
     async def export_chrome_trace(job_id: str) -> dict[str, Any]:
-        trace = cluster.tracer.export_chrome_trace(job_id=job_id)
+        tracer = live_hf.tracer if live_hf is not None else cluster.tracer
+        trace = tracer.export_chrome_trace(job_id=job_id)
         if not trace["traceEvents"]:
             raise HTTPException(status_code=404, detail=f"No trace spans found for job {job_id!r}")
         return trace
 
     @app.post("/v1/agent/run")
     async def run_agent_endpoint(req: AgentRunRequest) -> dict[str, Any]:
+        if live_hf is not None:
+            result = await live_hf.run_agent(
+                req.prompt,
+                mode=req.mode,
+                num_branches=req.num_branches,
+            )
+            out = result.to_dict()
+            out["execution_mode"] = "hf_paged_runtime"
+            out["model_id"] = live_hf.model_id
+            return out
         result = await cluster.run_agent(
             req.prompt,
             mode=req.mode,
             num_branches=req.num_branches,
         )
-        return result.to_dict()
+        out = result.to_dict()
+        out["execution_mode"] = "simulator"
+        return out
 
     @app.post("/v1/benchmark/run")
     async def run_benchmark_endpoint(req: BenchmarkRunRequest) -> dict[str, Any]:
-        # Run compute-bound ablation off the event loop so dashboard polling stays snappy
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             run_policy_ablation_matrix,
             scale=req.scale,
             hardware_name=req.hardware_profile,
             hbm_blocks=req.hbm_blocks,
             host_blocks=req.host_blocks,
         )
+        res["execution_mode"] = "simulator"
+        return res
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest) -> Any:
+        if live_hf is not None:
+            msg_dicts = [{"role": m.role, "content": m.content} for m in req.messages]
+            if req.stream:
+                return StreamingResponse(
+                    live_hf.stream_chat_completion(
+                        messages=msg_dicts,
+                        max_tokens=req.max_tokens,
+                        temperature=req.temperature,
+                        json_schema=req.json_schema,
+                        enable_jump_forward=req.enable_jump_forward,
+                        session_id=req.session_id,
+                    ),
+                    media_type="text/event-stream",
+                )
+            return await live_hf.chat_completion(
+                messages=msg_dicts,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
+                json_schema=req.json_schema,
+                enable_jump_forward=req.enable_jump_forward,
+                session_id=req.session_id,
+            )
+
         prompt_text = "\n".join(f"{m.role}: {m.content}" for m in req.messages)
         prompt_tokens = cluster.tokenizer.encode(prompt_text)
         session_key = req.session_id or f"chat-{uuid.uuid4().hex[:8]}"
@@ -306,12 +418,11 @@ def create_app(
         jf_saved = 0
         if req.json_schema is not None:
             decoder = ConstrainedDecoder(req.json_schema, cluster.tokenizer)
-            # Deterministic valid generation guided by schema
-            import numpy as np
-
-            rng = np.random.default_rng(42)
+            # Honest deterministic simulator preview (never Gaussian random noise!).
+            # For real LLM constrained logits, launch with `kestrel serve --backend hf --model ...`.
+            target_json = json.dumps(_deterministic_schema_example(req.json_schema), ensure_ascii=True)
             stats = decoder.generate(
-                lambda _gen: rng.normal(0.0, 1.0, size=cluster.tokenizer.vocab_size),
+                _make_guided_logit_fn(cluster.tokenizer, target_json),
                 max_tokens=req.max_tokens,
                 enable_jump_forward=req.enable_jump_forward,
             )
@@ -320,9 +431,10 @@ def create_app(
             jf_saved = stats.jump_forward_tokens
         else:
             reply_text = (
-                f"[Kestrel/{worker.worker_id}] Routed via {routing.strategy.value} "
+                f"[Kestrel Simulator/{worker.worker_id}] Routed via {routing.strategy.value} "
                 f"(HBM prefix hits: {match.hbm_hit_count} blocks, Host hits: {match.host_hit_count}, "
-                f"misses: {match.miss_count}). Prompt processed ({len(prompt_tokens)} tokens)."
+                f"misses: {match.miss_count}). Prompt processed ({len(prompt_tokens)} tokens). "
+                "Start with `--backend hf --model Qwen/Qwen2.5-1.5B-Instruct` for real LLM inference."
             )
             completion_tokens = cluster.tokenizer.encode(reply_text)[: req.max_tokens]
 
@@ -348,6 +460,7 @@ def create_app(
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": req.model,
+                        "execution_mode": "simulator",
                         "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
@@ -357,8 +470,10 @@ def create_app(
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": req.model,
+                    "execution_mode": "simulator",
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     "kestrel": {
+                        "execution_mode": "simulator",
                         "worker_id": worker.worker_id,
                         "hbm_hit_blocks": match.hbm_hit_count,
                         "jump_forward_steps_saved": jf_saved,
@@ -374,6 +489,7 @@ def create_app(
             "object": "chat.completion",
             "created": created,
             "model": req.model,
+            "execution_mode": "simulator",
             "choices": [
                 {
                     "index": 0,
@@ -387,6 +503,7 @@ def create_app(
                 "total_tokens": len(prompt_tokens) + len(completion_tokens),
             },
             "kestrel": {
+                "execution_mode": "simulator",
                 "worker_id": worker.worker_id,
                 "routing": routing.to_dict(),
                 "hbm_hit_blocks": match.hbm_hit_count,

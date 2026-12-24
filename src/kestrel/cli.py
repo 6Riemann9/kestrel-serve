@@ -17,6 +17,11 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         num_workers=args.workers,
         hardware_name=args.hardware,
         hbm_blocks_per_worker=args.hbm_blocks,
+        backend=args.backend,
+        model_id=args.model,
+        device=args.device,
+        dtype=args.dtype,
+        host_blocks=args.host_blocks,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
@@ -63,16 +68,21 @@ def main() -> None:
     p_serve = sub.add_parser("serve", help="Start Kestrel FastAPI server & Telemetry Control Room")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
+    p_serve.add_argument("--backend", choices=["sim", "hf"], default="sim")
+    p_serve.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    p_serve.add_argument("--device", default="auto")
+    p_serve.add_argument("--dtype", default="auto")
     p_serve.add_argument("--workers", type=int, default=3)
     p_serve.add_argument("--hardware", default="colab-t4-qwen7b")
-    p_serve.add_argument("--hbm-blocks", type=int, default=96)
+    p_serve.add_argument("--hbm-blocks", type=int, default=256)
+    p_serve.add_argument("--host-blocks", type=int, default=2048)
     p_serve.set_defaults(func=_cmd_serve)
 
     p_bench = sub.add_parser("bench", help="Run 5-Policy Ablation Matrix benchmark")
     p_bench.add_argument("--scale", choices=["fast", "standard"], default="standard")
     p_bench.add_argument("--hardware", default="colab-t4-qwen7b")
-    p_bench.add_argument("--hbm-blocks", type=int, default=140)
-    p_bench.add_argument("--host-blocks", type=int, default=1024)
+    p_bench.add_argument("--hbm-blocks", type=int, default=640)
+    p_bench.add_argument("--host-blocks", type=int, default=4096)
     p_bench.set_defaults(func=_cmd_bench)
 
     p_demo = sub.add_parser("demo", help="Run interactive CLI walkthrough of ReAct, DAG, and BoN Pruning")
