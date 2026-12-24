@@ -192,12 +192,12 @@ class AgentClusterRuntime:
         return (time.perf_counter() - self._origin_wall_s) * 1000.0
 
     def sync_router_directory(self) -> None:
-        """Refresh control-plane prefix hashes and load telemetry from every worker."""
+        """Apply O(|delta|) incremental prefix updates and load telemetry from every worker."""
         for wid, eng in self.workers.items():
             eng.pool.advance_dma(self._now_ms())
-            self.router.update_worker_state(
+            self.router.apply_worker_delta(
                 wid,
-                prefix_hashes=eng.pool.prefix_hashes_snapshot(),
+                prefix_deltas=eng.pool.drain_prefix_deltas(),
                 estimated_queue_wait_ms=eng.estimated_queue_wait_ms(),
                 active_seqs=len(eng._running) + eng.lease_manager.active_lease_count,
                 hbm_utilization=eng.pool.hbm_utilization,

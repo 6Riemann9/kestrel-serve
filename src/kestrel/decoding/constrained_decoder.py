@@ -1,21 +1,21 @@
 """Token-Level Constrained Logit Masker with State Mask Cache & Jump-Forward Engine.
 
-Key AI Infra optimizations implemented here:
-1. **Per-State Allowed-Token Cache**: Pre-filters vocabulary tokens by first valid character
-   at each DFA state so building a mask only inspects candidate tokens whose leading char
-   is in ``dfa.transitions[state]`` (10x–40x faster than scanning the full 150K vocabulary!).
-2. **Multi-Token Jump-Forward Fast-Path**: When the DFA enters a deterministic singular
-   chain (e.g., ``{"tool": "``, ``", "arguments": {"``, or a unique enum suffix), Kestrel
-   immediately tokenizes and injects the forced span in ONE chunked prefill advance instead
-   of executing ``k`` serial decode forward passes — typically saving 35–55% of decode steps
-   on structured agent tool calls while guaranteeing 100% JSON Schema conformance.
+Architecture notes:
+- Default backend (``backend="kestrel_fsm"``): zero-dependency lightweight Character DFA
+  designed to demonstrate singular-chain Jump-Forward compression and O(1) first-char mask
+  caching across arbitrary tokenizers.
+- Optional production backend (``backend="xgrammar"``): when ``xgrammar`` is installed,
+  exposes ``xgrammar.GrammarCompiler`` integration for full RFC-8259 JSON Schema grammars.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import json
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any
 
 import numpy as np
 
@@ -54,19 +54,42 @@ class DecodeStats:
         return max(0.0, 1.0 - (self.model_forward_steps / self.total_tokens))
 
 
+def xgrammar_available() -> bool:
+    """Return True if optional ``xgrammar`` constrained-decoding backend is installed."""
+    return importlib.util.find_spec("xgrammar") is not None
+
+
 class ConstrainedDecoder:
     """FSM-guided logit masker and Jump-Forward decoder for any ``TokenizerProtocol``."""
 
     def __init__(
         self,
-        schema: dict[str, object],
+        schema: dict[str, Any],
         tokenizer: TokenizerProtocol,
         *,
         min_jump_chars: int = 2,
+        backend: str = "kestrel_fsm",
     ) -> None:
+        if backend not in ("kestrel_fsm", "xgrammar"):
+            raise ValueError(f"Unsupported backend {backend!r}; expected 'kestrel_fsm' or 'xgrammar'")
         self.schema = schema
         self.tokenizer = tokenizer
         self.min_jump_chars = min_jump_chars
+        self.backend = backend
+        self._xgrammar_matcher: Any | None = None
+        if backend == "xgrammar":
+            if not xgrammar_available():
+                raise ImportError(
+                    "backend='xgrammar' requires the optional 'xgrammar' package (`pip install xgrammar`)."
+                )
+            import xgrammar as xgr  # type: ignore[import-not-found]
+
+            vocab_pieces = [tokenizer.id_to_piece(tid) for tid in range(tokenizer.vocab_size)]
+            tok_info = xgr.TokenizerInfo(vocab_pieces, vocab_size=tokenizer.vocab_size)
+            compiler = xgr.GrammarCompiler(tok_info)
+            compiled = compiler.compile_json_schema(json.dumps(schema))
+            self._xgrammar_matcher = xgr.GrammarMatcher(compiled)
+
         self.dfa: CharDFA = compile_json_schema_to_dfa(schema)
 
         # Index vocabulary tokens by their first character for fast state mask computation

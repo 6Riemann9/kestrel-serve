@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from kestrel.config import KVPoolConfig
 from kestrel.kv.block import BlockTier, compute_block_hashes
 from kestrel.kv.radix_pool import PagedRadixKVPool
@@ -67,11 +65,8 @@ def test_async_offload_and_prefetch_lifecycle_and_stale_hash_cleanup() -> None:
     ok, _, _ = pool.attach_sequence("s1", toks, now_ms=0.0)
     assert ok
     blks = pool.get_sequence_blocks("s1")
-    # Detach active & offload block 1 to Host DRAM
-    for b in blks:
-        b.active_seqs.discard("s1")
-        b.ref_count = 0
-        b.tier = BlockTier.HBM_EVICTABLE
+    # Detach active via official pool API & offload block 1 to Host DRAM
+    pool.detach_active_for_pause("s1")
 
     assert pool.begin_offload(blks[1].block_id, "s1", now_ms=10.0, dma_duration_ms=25.0)
     assert blks[1].tier == BlockTier.OFFLOADING
@@ -112,3 +107,41 @@ def test_async_offload_and_prefetch_lifecycle_and_stale_hash_cleanup() -> None:
     assert m_after.hbm_hit_count == 1
     assert m_after.miss_count == 1
     pool.verify_invariants()
+
+
+def test_o1_lru_buckets_and_incremental_prefix_deltas_match_full_snapshot_under_stress() -> None:
+    """Stress O(1) leaf/internal LRU buckets, incremental counters, and prefix delta stream."""
+    pool = PagedRadixKVPool(KVPoolConfig(block_size=4, hbm_blocks=24, host_blocks=48))
+    reconstructed_dir: dict[int, str] = {}
+
+    def _apply_deltas() -> None:
+        for ph, tier in pool.drain_prefix_deltas().items():
+            if tier is None:
+                reconstructed_dir.pop(ph, None)
+            else:
+                reconstructed_dir[ph] = tier
+
+    shared = [1, 2, 3, 4, 5, 6, 7, 8]  # 2 shared blocks
+    for step in range(40):
+        sid = f"seq-{step}"
+        toks = shared + [100 + step * 10 + j for j in range(12)]  # +3 private blocks
+        ok, _, _ = pool.attach_sequence(sid, toks, now_ms=float(step * 10), allow_demote_to_host=True)
+        assert ok
+        pool.verify_invariants()
+        _apply_deltas()
+        assert reconstructed_dir == pool.prefix_hashes_snapshot()
+
+        if step % 3 == 0:
+            full_blks, _ = pool.detach_active_for_pause(sid)
+            for b in full_blks[2:]:
+                pool.begin_offload(b.block_id, sid, now_ms=float(step * 10 + 1), dma_duration_ms=4.0)
+            pool.advance_dma(now_ms=float(step * 10 + 6))
+            for b in full_blks[2:]:
+                pool.unpin_block_lease(b.block_id, sid)
+        else:
+            pool.release_sequence(sid, keep_in_radix_cache=True)
+
+        pool.verify_invariants()
+        _apply_deltas()
+        assert reconstructed_dir == pool.prefix_hashes_snapshot()
+

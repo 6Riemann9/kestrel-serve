@@ -249,24 +249,9 @@ class KVLeaseManager:
     ) -> LeaseDecision:
         """Apply KV lease policy when an agent pauses to execute an external tool."""
         self.pool.advance_dma(now_ms)
-        blocks = self.pool.get_sequence_blocks(seq_id)
         total_tokens = len(self.pool.get_sequence_tokens(seq_id))
-
-        # Detach active compute status from blocks while remembering their IDs
-        full_blocks = [b for b in blocks if b.is_full]
-        partial_blocks = [b for b in blocks if not b.is_full]
-
-        for b in blocks:
-            b.active_seqs.discard(seq_id)
-            b.ref_count = max(0, b.ref_count - 1)
-            if b.ref_count == 0 and not b.active_seqs and b.hbm_slot is not None:
-                if b.tier == BlockTier.HBM_ACTIVE:
-                    b.tier = BlockTier.HBM_EVICTABLE
-
-        # Drop partial tail blocks cleanly (cheap to recompute, < block_size tokens)
-        for pb in partial_blocks:
-            if pb.ref_count == 0 and not pb.active_seqs and not pb.lease_holders:
-                self.pool.force_evict_block(pb.block_id)
+        # Detach active compute status through the pool API so O(1) eviction buckets stay synchronized
+        full_blocks, _partial_blocks = self.pool.detach_active_for_pause(seq_id)
 
         # Partition full blocks into actively-shared HBM prefix vs offloadable/private suffix.
         # Only pin blocks currently held by ANOTHER actively running sequence (ref_count > 0)

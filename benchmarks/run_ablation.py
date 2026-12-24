@@ -280,12 +280,12 @@ def experiment_3_cluster_routing(hardware_name: str = "colab-t4-qwen7b") -> dict
             )
 
         for turn_idx, (arrival_ms, sid, tokens) in enumerate(turn_trace):
-            # Advance ALL 4 real worker engines to the arrival timestamp before routing!
+            # Advance ALL 4 real worker engines to the arrival timestamp and sync O(|delta|) router updates!
             for wid, eng in workers.items():
                 eng.advance_until(arrival_ms)
-                router.update_worker_state(
+                router.apply_worker_delta(
                     wid,
-                    prefix_hashes=eng.pool.prefix_hashes_snapshot(),
+                    prefix_deltas=eng.pool.drain_prefix_deltas(),
                     estimated_queue_wait_ms=eng.estimated_queue_wait_ms(),
                     active_seqs=len(eng._running) + len(eng._waiting),
                     hbm_utilization=eng.pool.hbm_utilization,

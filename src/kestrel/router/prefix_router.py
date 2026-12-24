@@ -100,6 +100,30 @@ class PrefixAffinityRouter:
         entry.hbm_pressure = hbm_pressure
         entry.healthy = healthy
 
+    def apply_worker_delta(
+        self,
+        worker_id: str,
+        *,
+        prefix_deltas: dict[int, str | None],
+        estimated_queue_wait_ms: float,
+        active_seqs: int,
+        hbm_utilization: float,
+        hbm_pressure: float,
+        healthy: bool = True,
+    ) -> None:
+        """Apply O(|delta|) incremental prefix directory updates without full-table snapshot copies."""
+        entry = self._workers[worker_id]
+        for ph, tier in prefix_deltas.items():
+            if tier is None:
+                entry.prefix_hashes.pop(ph, None)
+            else:
+                entry.prefix_hashes[ph] = tier
+        entry.estimated_queue_wait_ms = estimated_queue_wait_ms
+        entry.active_seqs = active_seqs
+        entry.hbm_utilization = hbm_utilization
+        entry.hbm_pressure = hbm_pressure
+        entry.healthy = healthy
+
     def _match_worker_prefix(
         self, entry: WorkerDirectoryEntry, hashes: list[int]
     ) -> tuple[int, int]:
