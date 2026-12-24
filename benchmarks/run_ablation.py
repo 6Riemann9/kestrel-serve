@@ -37,7 +37,12 @@ from kestrel.config import (
     SchedulerPolicy,
 )
 from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
-from kestrel.engine.continuous_batch import AgentJobSpec, KestrelWorkerEngine
+from kestrel.engine.continuous_batch import (
+    AgentBranchSpec,
+    AgentJobSpec,
+    AgentStepSpec,
+    KestrelWorkerEngine,
+)
 from kestrel.engine.hardware_profile import get_hardware_profile
 from kestrel.engine.hf_backend import KestrelTensorKVBridge, TinyCausalLM, torch_generate_constrained
 from kestrel.kv.block import compute_block_hashes
@@ -73,7 +78,7 @@ def _run_single_config(
         ),
         scheduler=SchedulerConfig(
             policy=sched_policy,
-            max_batch_tokens=1024,
+            max_batch_tokens=4096,
             max_batch_seqs=24,
         ),
         enable_jump_forward=enable_jf,
@@ -82,8 +87,8 @@ def _run_single_config(
     )
     est = ToolLatencyEstimator()
     est.seed_prior("ast_lookup", 45.0, 10.0)
-    est.seed_prior("doc_search", 320.0, 55.0)
-    est.seed_prior("pytest_sandbox", 820.0, 130.0)
+    est.seed_prior("doc_search", 900.0, 140.0)
+    est.seed_prior("pytest_sandbox", 2200.0, 350.0)
 
     eng = KestrelWorkerEngine("w0", cfg, latency_estimator=est)
     for job in copy.deepcopy(jobs):
@@ -95,6 +100,8 @@ def _run_single_config(
     reload_st = m["histograms"].get("exposed_reload_stall_ms", {"mean": 0, "p95": 0})
     counters = m["counters"]
     derived = m["derived"]
+    turn_exposed = [t.exposed_reload_ms for t in eng.completed_turns]
+    turn_exposed_mean = sum(turn_exposed) / max(len(turn_exposed), 1)
     return {
         "jobs_completed": summary["jobs_completed"],
         "turns_completed": summary["turns_completed"],
@@ -106,6 +113,8 @@ def _run_single_config(
         "ttft_p50_ms": ttft["p50"],
         "ttft_p95_ms": ttft["p95"],
         "exposed_reload_mean_ms": reload_st["mean"],
+        "turn_exposed_reload_mean_ms": round(turn_exposed_mean, 3),
+        "verifier_overhead_ms": round(float(counters.get("verifier_overhead_ms", 0.0)), 2),
         "kv_reuse_rate": derived["kv_reuse_rate"],
         "hbm_hit_rate": derived["hbm_hit_rate"],
         "prefetch_accuracy": derived["prefetch_accuracy"],
@@ -119,9 +128,9 @@ def _run_single_config(
 
 
 def experiment_1_policy_sweep(hardware_name: str = "colab-t4-qwen7b") -> dict[str, Any]:
-    """Compare 5 policies across HBM pressure sweep on the standard mixed Agent workload."""
+    """Compare 5 policies across realistic long-context HBM pressure regimes."""
     jobs = generate_mixed_agent_workload(scale="standard", seed=42)
-    hbm_sweep = [96, 128, 160, 224]
+    hbm_sweep = [512, 640, 768, 1024]
     policies = [
         ("EVICT + FCFS", LeasePolicyMode.EVICT, SchedulerPolicy.FCFS, False, False),
         ("PIN_ALL + FCFS", LeasePolicyMode.PIN_ALL, SchedulerPolicy.FCFS, False, False),
@@ -138,7 +147,7 @@ def experiment_1_policy_sweep(hardware_name: str = "colab-t4-qwen7b") -> dict[st
                 jobs,
                 hardware_name=hardware_name,
                 hbm_blocks=hbm_b,
-                host_blocks=1536,
+                host_blocks=4096,
                 lease_mode=lm,
                 sched_policy=sp,
                 enable_jf=jf,
@@ -159,9 +168,9 @@ def experiment_2_component_attribution(hardware_name: str = "colab-t4-qwen7b") -
     """Incremental ablation isolating each Kestrel subsystem across workload types."""
     workloads = {
         "mixed": generate_mixed_agent_workload(scale="standard", seed=42),
-        "react_coding": generate_react_coding_jobs(num_jobs=18, seed=42),
-        "parallel_dag": generate_parallel_dag_jobs(num_jobs=12, fanout=3, seed=101),
-        "bon_verifier": generate_bon_verifier_jobs(num_jobs=10, n_branches=4, seed=202),
+        "react_coding": generate_react_coding_jobs(num_jobs=14, seed=42),
+        "parallel_dag": generate_parallel_dag_jobs(num_jobs=8, fanout=3, seed=101),
+        "bon_verifier": generate_bon_verifier_jobs(num_jobs=6, n_branches=4, seed=202),
     }
     stages = [
         ("0. Baseline (EVICT + FCFS)", LeasePolicyMode.EVICT, SchedulerPolicy.FCFS, False, False),
@@ -178,8 +187,8 @@ def experiment_2_component_attribution(hardware_name: str = "colab-t4-qwen7b") -
             res = _run_single_config(
                 jobs,
                 hardware_name=hardware_name,
-                hbm_blocks=128,
-                host_blocks=1536,
+                hbm_blocks=640,
+                host_blocks=4096,
                 lease_mode=lm,
                 sched_policy=sp,
                 enable_jf=jf,
@@ -192,98 +201,139 @@ def experiment_2_component_attribution(hardware_name: str = "colab-t4-qwen7b") -
 
 
 def experiment_3_cluster_routing(hardware_name: str = "colab-t4-qwen7b") -> dict[str, Any]:
-    """Benchmark 4 routing strategies across 4 replicas under multi-turn skewed agent traffic."""
+    """Benchmark 4 routing strategies across 4 REAL KestrelWorkerEngine replicas under hotspot skew.
+
+    Uses 4 full discrete-event ``KestrelWorkerEngine`` instances (real PagedRadixKVPool,
+    chunked prefill, continuous batching, and queue drainage) instead of a synthetic decay loop.
+    Consistent-Hash hashes shared leading prefix blocks (fair cache-aware baseline).
+    """
     hw = get_hardware_profile(hardware_name)
     rng = random.Random(77)
     num_workers = 4
     block_size = 16
 
-    # 30 agent sessions, each with 5 multi-turn continuations sharing growing prefixes,
-    # plus a Zipf-like hot tenant (first 6 sessions account for 50% of turns -> tests hotspot overflow!)
-    sessions: list[tuple[str, list[int]]] = []
-    for s in range(30):
-        sys_prefix = [10 + (s % 4) * 50 + (i % 40) for i in range(256)]
-        sess_tokens = sys_prefix + [500 + s * 100 + i for i in range(192)]
-        sessions.append((f"sess-{s:02d}", sess_tokens))
+    # 24 multi-turn agent sessions sharing 4 system/repo prefixes (1024 tok each),
+    # with hot tenant skew: 55% of arrivals belong to prefix group 0 (hot repo) ->
+    # tests whether a router preserves prefix locality AND breaks affinity when worker 0 saturates!
+    shared_repo_prefixes = [
+        [10 + g * 1000 + (i % 900) for i in range(1024)] for g in range(4)
+    ]
+    sessions: list[tuple[str, int, list[int]]] = []
+    for s in range(24):
+        group_idx = 0 if s < 6 else 1 + ((s - 6) % 3)
+        sess_tokens = shared_repo_prefixes[group_idx] + [
+            20_000 + s * 512 + i for i in range(512)
+        ]
+        sessions.append((f"sess-{s:02d}", group_idx, sess_tokens))
 
-    turn_trace: list[tuple[str, list[int]]] = []
-    session_turns = {sid: 0 for sid, _ in sessions}
-    for step in range(180):
-        # Skew: 50% traffic targets hot subset (sessions 0..5)
-        if rng.random() < 0.50:
-            s_idx = rng.randrange(0, 6)
+    # Build arrival-timestamped multi-turn trace (120 turns, inter-arrival ~95ms -> drives real queueing)
+    turn_trace: list[tuple[float, str, list[int]]] = []
+    session_turns = {sid: 0 for sid, _, _ in sessions}
+    t_arr = 0.0
+    for _ in range(120):
+        t_arr += rng.uniform(55.0, 135.0)
+        if rng.random() < 0.55:
+            s_idx = rng.randrange(0, 6)  # Hot prefix group 0
         else:
-            s_idx = rng.randrange(6, 30)
-        sid, base = sessions[s_idx]
+            s_idx = rng.randrange(6, 24)
+        sid, _, base = sessions[s_idx]
         t_num = session_turns[sid]
         session_turns[sid] += 1
-        # Append turn continuation tokens (growing context)
-        prompt = base + [9000 + s_idx * 50 + j for j in range(t_num * 48)]
-        turn_trace.append((sid, prompt))
+        prompt = base + [50_000 + s_idx * 1000 + j for j in range(t_num * 96)]
+        turn_trace.append((t_arr, sid, prompt))
 
     strategies = [
         ("Round-Robin", RoutingStrategy.ROUND_ROBIN),
         ("Least-Loaded", RoutingStrategy.LEAST_LOADED),
-        ("Consistent-Hash", RoutingStrategy.CONSISTENT_HASH),
+        ("Consistent-Hash (Prefix)", RoutingStrategy.CONSISTENT_HASH),
         ("Kestrel Prefix-Affinity", RoutingStrategy.KESTREL_PREFIX_AFFINITY),
     ]
 
     results: list[dict[str, Any]] = []
     for label, strat in strategies:
         router = PrefixAffinityRouter(
-            RouterConfig(strategy=strat, overload_hbm_threshold=0.72, overload_penalty_ms=420.0)
+            RouterConfig(strategy=strat, overload_hbm_threshold=0.72, overload_penalty_ms=550.0)
         )
-        worker_caches: dict[str, dict[int, str]] = {f"w{i}": {} for i in range(num_workers)}
-        worker_queues: dict[str, float] = {f"w{i}": 0.0 for i in range(num_workers)}
+        workers: dict[str, KestrelWorkerEngine] = {}
         worker_counts: dict[str, int] = {f"w{i}": 0 for i in range(num_workers)}
+
         for i in range(num_workers):
+            wid = f"w{i}"
+            w_cfg = EngineConfig(
+                hardware=hw,
+                kv_pool=KVPoolConfig(
+                    block_size=block_size,
+                    hbm_blocks=640,
+                    host_blocks=2048,
+                    kv_bytes_per_token=hw.kv_bytes_per_token,
+                ),
+                lease=LeasePolicyConfig(mode=LeasePolicyMode.KESTREL),
+                scheduler=SchedulerConfig(
+                    policy=SchedulerPolicy.CRITICAL_PATH_DAG,
+                    max_batch_tokens=2048,
+                    max_batch_seqs=16,
+                ),
+                enable_jump_forward=False,
+                enable_branch_pruning=False,
+            )
+            workers[wid] = KestrelWorkerEngine(wid, w_cfg)
             router.register_worker(
-                WorkerDirectoryEntry(worker_id=f"w{i}", hardware=hw, block_size=block_size)
+                WorkerDirectoryEntry(worker_id=wid, hardware=hw, block_size=block_size)
             )
 
-        latencies: list[float] = []
-        total_blocks = 0
-        hit_blocks = 0
-        for sid, tokens in turn_trace:
-            # Exponential queue decay between arrivals
-            for wid in worker_queues:
-                worker_queues[wid] = max(0.0, worker_queues[wid] - 18.0)
-                pressure = min(0.98, worker_queues[wid] / 260.0)
+        for turn_idx, (arrival_ms, sid, tokens) in enumerate(turn_trace):
+            # Advance ALL 4 real worker engines to the arrival timestamp before routing!
+            for wid, eng in workers.items():
+                eng.advance_until(arrival_ms)
                 router.update_worker_state(
                     wid,
-                    prefix_hashes=worker_caches[wid],
-                    estimated_queue_wait_ms=worker_queues[wid],
-                    active_seqs=int(worker_queues[wid] // 35),
-                    hbm_utilization=pressure,
-                    hbm_pressure=pressure,
+                    prefix_hashes=eng.pool.prefix_hashes_snapshot(),
+                    estimated_queue_wait_ms=eng.estimated_queue_wait_ms(),
+                    active_seqs=len(eng._running) + len(eng._waiting),
+                    hbm_utilization=eng.pool.hbm_utilization,
+                    hbm_pressure=eng.pool.hbm_pressure,
                 )
 
             dec = router.route(tokens, session_key=sid)
             wid = dec.selected_worker_id
             worker_counts[wid] += 1
 
-            hashes = compute_block_hashes(tokens, block_size)
-            total_blocks += len(hashes)
-            hit_blocks += dec.matched_hbm_blocks + dec.matched_host_blocks
+            # Submit this turn as a genuine single-turn job into the selected KestrelWorkerEngine
+            job = AgentJobSpec(
+                job_id=f"rt-{turn_idx:03d}-{sid}",
+                workload_type="chat",
+                arrival_ms=arrival_ms,
+                deadline_ms=arrival_ms + 3000.0,
+                branches=[
+                    AgentBranchSpec(
+                        branch_id="turn",
+                        shared_prefix_tokens=tokens,
+                        steps=[
+                            AgentStepSpec(
+                                prompt_delta_tokens=[],
+                                decode_tokens=16,
+                                has_structured_tool_call=False,
+                            )
+                        ],
+                    )
+                ],
+            )
+            workers[wid].submit_job(job)
 
-            miss_tokens = max(0, len(tokens) - (dec.matched_hbm_blocks + dec.matched_host_blocks) * block_size)
-            exec_ms = hw.prefill_ms(miss_tokens, len(tokens)) + hw.dma_ms(dec.matched_host_blocks * block_size)
-            turn_lat = worker_queues[wid] + exec_ms
-            latencies.append(turn_lat)
-            worker_queues[wid] += exec_ms
+        # Drain all 4 real workers to completion and aggregate true end-to-end turn latencies
+        turn_latencies: list[float] = []
+        total_blocks = 0
+        hit_blocks = 0
+        for eng in workers.values():
+            eng.run_until_idle()
+            for tr in eng.completed_turns:
+                turn_latencies.append(tr.ttft_ms + tr.decode_ms)
+                total_blocks += tr.hbm_hit_blocks + tr.host_hit_blocks + tr.recompute_blocks
+                hit_blocks += tr.hbm_hit_blocks + tr.host_hit_blocks
 
-            # Insert new blocks into chosen worker's cache (bounded LRU size=600 blocks)
-            w_cache = worker_caches[wid]
-            for ph in hashes:
-                w_cache[ph] = "hbm"
-            if len(w_cache) > 600:
-                excess = len(w_cache) - 600
-                for old_k in list(w_cache.keys())[:excess]:
-                    del w_cache[old_k]
-
-        lat_sorted = sorted(latencies)
+        lat_sorted = sorted(turn_latencies)
         p95 = lat_sorted[int(0.95 * (len(lat_sorted) - 1))]
-        mean_lat = sum(latencies) / len(latencies)
+        mean_lat = sum(turn_latencies) / max(len(turn_latencies), 1)
         imbalance = max(worker_counts.values()) / max(min(worker_counts.values()), 1)
         results.append(
             {
@@ -421,10 +471,10 @@ def main() -> None:
     print(f"Saved complete ablation results to {out_path}")
 
     # Print executive summary table
-    row_128 = exp1["by_hbm_blocks"]["128"]
-    print("\n=== Executive Summary (HBM=128 blocks, Mixed Agentic Workload) ===")
+    row_ref = exp1["by_hbm_blocks"]["640"]
+    print("\n=== Executive Summary (HBM=640 blocks, Realistic 2K-4K Agentic Workload) ===")
     print(f"{'Policy':<24} {'P95 JCT(ms)':>12} {'P95 TTFT(ms)':>13} {'KV Reuse':>10} {'Recomp Blk':>11} {'JF Saved':>9} {'Pruned':>7}")
-    for r in row_128:
+    for r in row_ref:
         print(
             f"{r['label']:<24} {r['jct_p95_ms']:>12.1f} {r['ttft_p95_ms']:>13.1f} "
             f"{r['kv_reuse_rate']*100:>9.1f}% {r['kv_blocks_recomputed']:>11d} "

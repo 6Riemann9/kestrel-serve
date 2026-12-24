@@ -120,6 +120,12 @@ class PagedRadixKVPool:
     def get_block(self, block_id: int) -> KVBlock | None:
         return self._blocks.get(block_id)
 
+    def radix_children_count(self, prefix_hash: int | None) -> int:
+        """Return number of distinct child blocks branching off ``prefix_hash`` in the Radix tree."""
+        if prefix_hash is None:
+            return 0
+        return len(self._radix_children.get(prefix_hash, ()))
+
     def get_sequence_blocks(self, seq_id: str) -> list[KVBlock]:
         ids = self._seq_tables.get(seq_id, [])
         return [self._blocks[bid] for bid in ids if bid in self._blocks]
@@ -285,6 +291,7 @@ class PagedRadixKVPool:
         now_ms: float,
         *,
         precomputed_hashes: list[int] | None = None,
+        allow_demote_to_host: bool = False,
     ) -> tuple[bool, PrefixMatchResult, list[KVBlock]]:
         """Attach or extend a sequence in the Radix pool, allocating HBM slots for misses.
 
@@ -343,7 +350,7 @@ class PagedRadixKVPool:
 
         # 3. Promote Host-resident blocks into HBM (caller accounts for reload DMA latency)
         for blk in match.host_blocks:
-            slot = self._allocate_hbm_slot(now_ms)
+            slot = self._allocate_hbm_slot(now_ms, allow_demote_to_host=allow_demote_to_host)
             assert slot is not None
             blk.hbm_slot = slot
             blk.tier = BlockTier.HBM_ACTIVE
@@ -355,7 +362,7 @@ class PagedRadixKVPool:
 
         # 4. Allocate fresh HBM blocks for missed full blocks
         for idx in match.miss_block_indices:
-            slot = self._allocate_hbm_slot(now_ms)
+            slot = self._allocate_hbm_slot(now_ms, allow_demote_to_host=allow_demote_to_host)
             assert slot is not None
             ph = hashes[idx]
             parent_hash = hashes[idx - 1] if idx > 0 else None
@@ -381,7 +388,7 @@ class PagedRadixKVPool:
 
         # 5. Allocate private partial tail block if token count isn't a multiple of block_size
         if needs_partial:
-            slot = self._allocate_hbm_slot(now_ms)
+            slot = self._allocate_hbm_slot(now_ms, allow_demote_to_host=allow_demote_to_host)
             assert slot is not None
             tail_start = len(hashes) * self.block_size
             tail_chunk = tuple(token_ids[tail_start:])
@@ -408,12 +415,21 @@ class PagedRadixKVPool:
         self._seq_tokens[seq_id] = list(token_ids)
         return True, match, newly_allocated
 
-    def append_tokens(self, seq_id: str, new_tokens: list[int], now_ms: float) -> bool:
+    def append_tokens(
+        self,
+        seq_id: str,
+        new_tokens: list[int],
+        now_ms: float,
+        *,
+        allow_demote_to_host: bool = False,
+    ) -> bool:
         """Append decoded or jump-forward tokens to an active sequence, sealing full blocks."""
         if not new_tokens:
             return True
         if seq_id not in self._seq_tables:
-            ok, _, _ = self.attach_sequence(seq_id, new_tokens, now_ms)
+            ok, _, _ = self.attach_sequence(
+                seq_id, new_tokens, now_ms, allow_demote_to_host=allow_demote_to_host
+            )
             return ok
 
         cur_tokens = self._seq_tokens[seq_id]
@@ -427,7 +443,7 @@ class PagedRadixKVPool:
                 tail = None
 
             if tail is None or tail.is_full:
-                slot = self._allocate_hbm_slot(now_ms)
+                slot = self._allocate_hbm_slot(now_ms, allow_demote_to_host=allow_demote_to_host)
                 if slot is None:
                     cur_tokens.pop()
                     return False
@@ -452,7 +468,7 @@ class PagedRadixKVPool:
             else:
                 # Copy-on-Write protection if partial block were ever shared
                 if tail.ref_count > 1:
-                    slot = self._allocate_hbm_slot(now_ms)
+                    slot = self._allocate_hbm_slot(now_ms, allow_demote_to_host=allow_demote_to_host)
                     if slot is None:
                         cur_tokens.pop()
                         return False

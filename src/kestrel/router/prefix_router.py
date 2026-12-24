@@ -167,11 +167,16 @@ class PrefixAffinityRouter:
                 key=lambda w: (w.estimated_queue_wait_ms, w.active_seqs, w.hbm_pressure, w.worker_id),
             )
         elif strategy == RoutingStrategy.CONSISTENT_HASH:
-            key_material = (
-                session_key.encode("utf-8")
-                if session_key
-                else str(hashes[:2] if hashes else token_ids[:16]).encode("utf-8")
-            )
+            # Fair shared-prefix consistent hashing: hash leading prefix blocks (e.g., system
+            # + shared job context) rather than opaque session_key so sibling sessions sharing
+            # a prefix naturally co-locate, exposing hotspot overload cleanly without a strawman.
+            if hashes:
+                prefix_sig = hashes[: min(len(hashes), 8)]
+                key_material = ",".join(str(h) for h in prefix_sig).encode("utf-8")
+            elif session_key:
+                key_material = session_key.encode("utf-8")
+            else:
+                key_material = str(token_ids[:16]).encode("utf-8")
             digest = int.from_bytes(hashlib.blake2b(key_material, digest_size=8).digest(), "little")
             chosen = healthy[digest % len(healthy)]
         else:

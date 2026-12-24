@@ -59,7 +59,9 @@ class AgentTurnRequest:
     completed_at_ms: float | None = None
     jump_forward_tokens_saved: int = 0
     jump_forward_steps_saved: int = 0
-    exposed_reload_ms: float = 0.0
+    jump_forward_prefill_ms: float = 0.0
+    pending_reload_ms: float = 0.0
+    total_exposed_reload_ms: float = 0.0
     recompute_blocks: int = 0
     hbm_hit_blocks: int = 0
     host_hit_blocks: int = 0

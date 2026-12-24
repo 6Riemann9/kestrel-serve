@@ -111,17 +111,17 @@ class LeasePolicyConfig:
     mode: LeasePolicyMode = LeasePolicyMode.KESTREL
     hbm_high_watermark: float = 0.72
     hbm_low_watermark: float = 0.45
-    # Marginal HBM opportunity cost scaling (effective ms per GB-second at pressure=1.0)
-    hbm_opp_cost_base_ms_per_gb_s: float = 18.0
-    hbm_opp_cost_pressure_gain: float = 280.0
+    # Marginal HBM opportunity cost scaling (effective ms per HBM-pool-share-second)
+    hbm_opp_cost_base_ms_per_gb_s: float = 8.0
+    hbm_opp_cost_pressure_gain: float = 110.0
     host_opp_cost_ms_per_gb_s: float = 1.5
     latency_weight: float = 1.0
-    pcie_energy_weight: float = 0.15
+    pcie_energy_weight: float = 0.55
     compute_weight: float = 0.65
     # Predictive prefetch triggers when elapsed >= quantile(prefetch_quantile) - T_dma
     enable_predictive_prefetch: bool = True
-    prefetch_quantile: float = 0.35
-    prefetch_hbm_headroom_limit: float = 0.88
+    prefetch_quantile: float = 0.50
+    prefetch_hbm_headroom_limit: float = 0.85
     enable_shared_prefix_pinning: bool = True
     min_offload_blocks: int = 2
     max_lease_ttl_ms: float = 60_000.0
@@ -163,4 +163,7 @@ class EngineConfig:
     enable_branch_pruning: bool = True
     prune_score_margin: float = 0.25
     prune_min_steps: int = 1
+    # Step Verifier / PRM forward-pass overhead charged during Best-of-N pruning
+    verifier_context_tokens: int = 128
+    verifier_forward_ms: float | None = None
     seed: int = 42

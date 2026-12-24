@@ -43,19 +43,19 @@ def _make_token_block(seed_offset: int, length: int) -> list[int]:
 
 def generate_react_coding_jobs(
     *,
-    num_jobs: int = 16,
+    num_jobs: int = 12,
     seed: int = 42,
-    shared_prefix_tokens: int = 256,
-    private_turn_tokens: int = 128,
+    shared_prefix_tokens: int = 1024,
+    private_turn_tokens: int = 1024,
 ) -> list[AgentJobSpec]:
-    """Generate multi-turn ReAct coding agents with realistic bimodal tool latencies."""
+    """Generate multi-turn ReAct coding agents at realistic 2K-4K context & 0.5-4s tool RTT scale."""
     rng = random.Random(seed)
     shared_system = _make_token_block(1, shared_prefix_tokens)
     jobs: list[AgentJobSpec] = []
 
     t_cursor = 0.0
     for idx in range(num_jobs):
-        t_cursor += rng.uniform(190.0, 380.0)
+        t_cursor += rng.uniform(350.0, 750.0)
         num_turns = rng.choice([3, 4])
         steps: list[AgentStepSpec] = []
         for turn in range(num_turns):
@@ -66,17 +66,19 @@ def generate_react_coding_jobs(
             else:
                 if turn % 2 == 0:
                     tool_name = "pytest_sandbox"
-                    rtt = max(250.0, rng.gauss(900.0, 140.0))
+                    rtt = max(900.0, rng.gauss(2400.0, 380.0))
                 else:
                     tool_name = "ast_lookup"
                     rtt = max(15.0, rng.gauss(45.0, 10.0))
 
-            delta = _make_token_block(1000 + idx * 17 + turn, private_turn_tokens if turn == 0 else 64)
-            tool_res = _make_token_block(5000 + idx * 17 + turn, 80) if tool_name else []
+            delta = _make_token_block(
+                1000 + idx * 17 + turn, private_turn_tokens if turn == 0 else 192
+            )
+            tool_res = _make_token_block(5000 + idx * 17 + turn, 320) if tool_name else []
             steps.append(
                 AgentStepSpec(
                     prompt_delta_tokens=delta,
-                    decode_tokens=36 if not is_last else 44,
+                    decode_tokens=36 if not is_last else 48,
                     tool_name=tool_name,
                     tool_rtt_ms=rtt,
                     tool_result_tokens=tool_res,
@@ -89,7 +91,7 @@ def generate_react_coding_jobs(
                 job_id=f"react-{idx:03d}",
                 workload_type="react_coding",
                 arrival_ms=t_cursor,
-                deadline_ms=t_cursor + 4200.0,
+                deadline_ms=t_cursor + 12000.0,
                 branches=[
                     AgentBranchSpec(
                         branch_id="main",
@@ -104,23 +106,23 @@ def generate_react_coding_jobs(
 
 def generate_parallel_dag_jobs(
     *,
-    num_jobs: int = 10,
+    num_jobs: int = 8,
     fanout: int = 3,
     seed: int = 101,
 ) -> list[AgentJobSpec]:
-    """Generate Fan-Out / Fan-In parallel research DAGs with a join synthesis barrier."""
+    """Generate Fan-Out / Fan-In parallel deep-research DAGs at 2K-3.5K context scale."""
     rng = random.Random(seed)
-    shared_system = _make_token_block(2, 224)
+    shared_system = _make_token_block(2, 1024)
     jobs: list[AgentJobSpec] = []
 
     t_cursor = 0.0
     for idx in range(num_jobs):
-        t_cursor += rng.uniform(260.0, 480.0)
+        t_cursor += rng.uniform(550.0, 1100.0)
         barrier_id = f"bar-dag-{idx:03d}"
-        job_prefix = shared_system + _make_token_block(200 + idx, 96)
+        job_prefix = shared_system + _make_token_block(200 + idx, 512)
         branches: list[AgentBranchSpec] = []
         for b in range(fanout):
-            rtt = max(120.0, rng.gauss(320.0 + b * 240.0, 55.0))
+            rtt = max(400.0, rng.gauss(900.0 + b * 650.0, 140.0))
             t_name = "doc_search" if b == 0 else "pytest_sandbox"
             branches.append(
                 AgentBranchSpec(
@@ -129,16 +131,16 @@ def generate_parallel_dag_jobs(
                     barrier_id=barrier_id,
                     steps=[
                         AgentStepSpec(
-                            prompt_delta_tokens=_make_token_block(3000 + idx * 10 + b, 64),
+                            prompt_delta_tokens=_make_token_block(3000 + idx * 10 + b, 384),
                             decode_tokens=32,
                             tool_name=t_name,
                             tool_rtt_ms=rtt,
-                            tool_result_tokens=_make_token_block(6000 + idx * 10 + b, 64),
+                            tool_result_tokens=_make_token_block(6000 + idx * 10 + b, 384),
                             has_structured_tool_call=True,
                             tool_schema=TOOL_CALL_SCHEMA,
                         ),
                         AgentStepSpec(
-                            prompt_delta_tokens=_make_token_block(7000 + idx * 10 + b, 32),
+                            prompt_delta_tokens=_make_token_block(7000 + idx * 10 + b, 128),
                             decode_tokens=28,
                             has_structured_tool_call=False,
                         ),
@@ -147,8 +149,8 @@ def generate_parallel_dag_jobs(
             )
 
         join_step = AgentStepSpec(
-            prompt_delta_tokens=_make_token_block(8000 + idx, 48),
-            decode_tokens=40,
+            prompt_delta_tokens=_make_token_block(8000 + idx, 256),
+            decode_tokens=48,
             has_structured_tool_call=False,
         )
         jobs.append(
@@ -156,7 +158,7 @@ def generate_parallel_dag_jobs(
                 job_id=f"dag-{idx:03d}",
                 workload_type="parallel_dag",
                 arrival_ms=t_cursor,
-                deadline_ms=t_cursor + 3200.0,
+                deadline_ms=t_cursor + 10000.0,
                 branches=branches,
                 join_synthesis_step=join_step,
             )
@@ -166,21 +168,21 @@ def generate_parallel_dag_jobs(
 
 def generate_bon_verifier_jobs(
     *,
-    num_jobs: int = 8,
+    num_jobs: int = 6,
     n_branches: int = 4,
     seed: int = 202,
 ) -> list[AgentJobSpec]:
-    """Generate Best-of-N (N=4) test-time scaling jobs with intermediate step verifier scores."""
+    """Generate Best-of-N (N=4) test-time scaling jobs at 2K-3.5K context scale."""
     rng = random.Random(seed)
-    shared_system = _make_token_block(3, 256)
+    shared_system = _make_token_block(3, 1024)
     jobs: list[AgentJobSpec] = []
 
     t_cursor = 0.0
     for idx in range(num_jobs):
-        t_cursor += rng.uniform(320.0, 560.0)
+        t_cursor += rng.uniform(700.0, 1250.0)
         group_id = f"bon-grp-{idx:03d}"
         barrier_id = f"bar-bon-{idx:03d}"
-        job_prefix = shared_system + _make_token_block(400 + idx, 128)
+        job_prefix = shared_system + _make_token_block(400 + idx, 768)
         branches: list[AgentBranchSpec] = []
         score_profile = [0.92, 0.72, 0.42, 0.30, 0.25]
         for b in range(n_branches):
@@ -193,27 +195,27 @@ def generate_bon_verifier_jobs(
                     branch_group_id=group_id,
                     steps=[
                         AgentStepSpec(
-                            prompt_delta_tokens=_make_token_block(9000 + idx * 10 + b, 64),
+                            prompt_delta_tokens=_make_token_block(9000 + idx * 10 + b, 320),
                             decode_tokens=34,
                             tool_name="pytest_sandbox",
-                            tool_rtt_ms=max(200.0, rng.gauss(650.0, 90.0)),
-                            tool_result_tokens=_make_token_block(11000 + idx * 10 + b, 64),
+                            tool_rtt_ms=max(600.0, rng.gauss(1800.0, 260.0)),
+                            tool_result_tokens=_make_token_block(11000 + idx * 10 + b, 320),
                             has_structured_tool_call=True,
                             tool_schema=TOOL_CALL_SCHEMA,
                             verifier_score_after_turn=sc,
                         ),
                         AgentStepSpec(
-                            prompt_delta_tokens=_make_token_block(12000 + idx * 10 + b, 64),
+                            prompt_delta_tokens=_make_token_block(12000 + idx * 10 + b, 256),
                             decode_tokens=40,
                             tool_name="pytest_sandbox",
-                            tool_rtt_ms=max(200.0, rng.gauss(650.0, 90.0)),
-                            tool_result_tokens=_make_token_block(13000 + idx * 10 + b, 64),
+                            tool_rtt_ms=max(600.0, rng.gauss(1800.0, 260.0)),
+                            tool_result_tokens=_make_token_block(13000 + idx * 10 + b, 256),
                             has_structured_tool_call=True,
                             tool_schema=TOOL_CALL_SCHEMA,
                             verifier_score_after_turn=sc,
                         ),
                         AgentStepSpec(
-                            prompt_delta_tokens=_make_token_block(14000 + idx * 10 + b, 32),
+                            prompt_delta_tokens=_make_token_block(14000 + idx * 10 + b, 128),
                             decode_tokens=36,
                             has_structured_tool_call=False,
                             verifier_score_after_turn=sc,
@@ -226,7 +228,7 @@ def generate_bon_verifier_jobs(
                 job_id=f"bon-{idx:03d}",
                 workload_type="bon_verifier",
                 arrival_ms=t_cursor,
-                deadline_ms=t_cursor + 3800.0,
+                deadline_ms=t_cursor + 12000.0,
                 branches=branches,
             )
         )
@@ -240,13 +242,13 @@ def generate_mixed_agent_workload(
 ) -> list[AgentJobSpec]:
     """Build combined multi-tenant workload mixing ReAct, Parallel DAG, and Best-of-N agents."""
     if scale == "fast":
-        react = generate_react_coding_jobs(num_jobs=8, seed=seed)
-        dag = generate_parallel_dag_jobs(num_jobs=4, fanout=3, seed=seed + 1)
-        bon = generate_bon_verifier_jobs(num_jobs=4, n_branches=4, seed=seed + 2)
+        react = generate_react_coding_jobs(num_jobs=6, seed=seed)
+        dag = generate_parallel_dag_jobs(num_jobs=3, fanout=3, seed=seed + 1)
+        bon = generate_bon_verifier_jobs(num_jobs=3, n_branches=4, seed=seed + 2)
     else:
-        react = generate_react_coding_jobs(num_jobs=14, seed=seed)
-        dag = generate_parallel_dag_jobs(num_jobs=8, fanout=3, seed=seed + 1)
-        bon = generate_bon_verifier_jobs(num_jobs=6, n_branches=4, seed=seed + 2)
+        react = generate_react_coding_jobs(num_jobs=12, seed=seed)
+        dag = generate_parallel_dag_jobs(num_jobs=6, fanout=3, seed=seed + 1)
+        bon = generate_bon_verifier_jobs(num_jobs=5, n_branches=4, seed=seed + 2)
 
     combined = react + dag + bon
     combined.sort(key=lambda j: j.arrival_ms)

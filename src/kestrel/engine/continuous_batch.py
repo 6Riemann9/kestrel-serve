@@ -1,11 +1,15 @@
-"""Continuous-Batching & Chunked-Prefill Agentic Inference Worker Engine.
+"""Discrete-Event Continuous-Batching & Chunked-Prefill Agentic Worker Simulator.
+
+Explicitly models single-GPU continuous batching calibrated to ``HardwareProfile`` for
+multi-policy and multi-worker cluster scheduling studies (for real CUDA PyTorch execution
+with PagedAttention KV pools, see ``kestrel.engine.paged_qwen``).
 
 Integrates:
 - ``PagedRadixKVPool`` (Tier-1 HBM + Tier-2 Host Pinned DRAM + CoW Forking)
 - ``KVLeaseManager`` (Tool-RTT-Aware PIN / OFFLOAD+PREFETCH / EVICT)
 - ``CriticalPathDAGScheduler`` (Critical-path + join-barrier straggler + prefix locality)
-- ``ConstrainedDecoder`` (Compressed FSM Jump-Forward step reduction on tool-call JSON)
-- Mid-flight Speculative Branch Pruning (Best-of-N / Tree-of-Thought instant KV reclamation)
+- ``ConstrainedDecoder`` (Single-path DFA Jump-Forward savings with explicit prefill cost)
+- Mid-flight Speculative Branch Pruning with explicit Step Verifier forward-pass latency
 - Full structured ``TraceCollector`` spans + Prometheus ``MetricsRegistry``
 """
 
@@ -15,7 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from kestrel.config import EngineConfig
+from kestrel.config import EngineConfig, LeasePolicyMode
 from kestrel.decoding.constrained_decoder import ConstrainedDecoder
 from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
 from kestrel.engine.scheduler import AgentTurnRequest, CriticalPathDAGScheduler
@@ -125,7 +129,7 @@ class KestrelWorkerEngine:
         self.metrics = metrics or MetricsRegistry()
         self.tracer = tracer or TraceCollector()
 
-        # Pre-compiled Jump-Forward ratio cache by schema signature
+        # Pre-compiled Jump-Forward ratio cache by schema signature: (ratio, jf_events_per_path)
         self._schema_jf_ratio_cache: dict[str, tuple[float, int]] = {}
 
         # Live runtime queues & job state
@@ -150,47 +154,87 @@ class KestrelWorkerEngine:
         self.completed_job_jcts: dict[str, float] = {}
 
     # ------------------------------------------------------------------
-    # Jump-Forward Deterministic Savings Computation
+    # Jump-Forward Deterministic Savings Computation (Single Valid Path)
     # ------------------------------------------------------------------
     def _estimate_jump_forward_savings(
         self, decode_tokens: int, schema: dict[str, Any] | None
-    ) -> tuple[int, int]:
-        """Compute exact Jump-Forward skipped tokens and decode steps saved using ``ConstrainedDecoder``."""
+    ) -> tuple[int, int, int]:
+        """Estimate Jump-Forward skipped tokens on ONE complete valid DFA output path.
+
+        Unlike summing all mutually exclusive enum branches across the DFA, this walks
+        a single deterministic representative valid JSON output from ``start_state`` to
+        an accepting state and computes the true fraction of forced syntax tokens.
+
+        Returns ``(saved_tokens, decode_steps_saved, jump_events)``.
+        """
         if not self.config.enable_jump_forward or decode_tokens <= 4:
-            return 0, 0
+            return 0, 0, 0
         if schema is None:
-            # Standard canonical tool-call JSON boilerplate ratio (~38% syntax tokens)
-            saved = max(1, int(decode_tokens * 0.38))
-            return saved, saved
+            ratio, jf_events = 0.36, 3
+        else:
+            sig = repr(sorted(schema.items()))
+            cached = self._schema_jf_ratio_cache.get(sig)
+            if cached is None:
+                decoder = ConstrainedDecoder(schema, self.tokenizer)
+                state = decoder.dfa.start_state
+                path_total_tokens = 0
+                path_forced_tokens = 0
+                path_jf_events = 0
+                in_free_span_steps = 0
+                max_walk = 256
 
-        sig = repr(sorted(schema.items()))
-        cached = self._schema_jf_ratio_cache.get(sig)
-        if cached is None:
-            decoder = ConstrainedDecoder(schema, self.tokenizer)
-            # Measure exact forced singular-chain characters across the schema's DFA
-            total_forced_tokens = 0
-            visited: set[int] = set()
-            for st in range(decoder.dfa.num_states):
-                if st in visited:
-                    continue
-                jf = decoder.try_jump_forward(st)
-                if jf.jumped:
-                    total_forced_tokens += len(jf.forced_token_ids)
-                    cur = st
-                    for ch in jf.forced_text:
-                        visited.add(cur)
-                        nxt = decoder.dfa.step_char(cur, ch)
-                        if nxt is None:
-                            break
-                        cur = nxt
-            ratio = min(0.55, total_forced_tokens / max(decode_tokens, total_forced_tokens + 8))
-            cached = (ratio, total_forced_tokens)
-            self._schema_jf_ratio_cache[sig] = cached
+                for _ in range(max_walk):
+                    if decoder.dfa.is_accepting(state) and not decoder.dfa.transitions.get(state):
+                        break
+                    jf = decoder.try_jump_forward(state)
+                    if jf.jumped and jf.forced_token_ids:
+                        path_forced_tokens += len(jf.forced_token_ids)
+                        path_total_tokens += len(jf.forced_token_ids)
+                        path_jf_events += 1
+                        state = jf.new_state
+                        in_free_span_steps = 0
+                        continue
 
-        ratio, total_forced = cached
-        saved_tokens = min(decode_tokens - 2, max(total_forced, int(decode_tokens * ratio)))
-        saved_tokens = max(0, saved_tokens)
-        return saved_tokens, saved_tokens
+                    edges = decoder.dfa.transitions.get(state, {})
+                    if not edges:
+                        break
+                    # Walk representative non-trivial free content (e.g., 6 chars inside a string
+                    # or 3 digits inside a number) before taking the closing delimiter, so the
+                    # deterministic syntax ratio reflects realistic tool calls rather than empty "".
+                    chosen_ch: str | None = None
+                    if '"' in edges and len(edges) > 20:
+                        if in_free_span_steps >= 6:
+                            chosen_ch = '"'
+                        else:
+                            chosen_ch = next((c for c in "query01" if c in edges), sorted(edges)[0])
+                    elif any(c in edges for c in (",", "}", "]")) and any(c.isdigit() for c in edges):
+                        if in_free_span_steps >= 3:
+                            chosen_ch = next(c for c in (",", "}", "]") if c in edges)
+                        else:
+                            chosen_ch = next(c for c in "2501" if c in edges)
+                    else:
+                        # Enum / boolean / key start: pick lexicographically first valid branch
+                        chosen_ch = sorted(edges)[0]
+
+                    nxt = decoder.dfa.step_char(state, chosen_ch)
+                    if nxt is None:
+                        break
+                    state = nxt
+                    path_total_tokens += 1
+                    in_free_span_steps += 1
+
+                ratio = min(0.65, path_forced_tokens / max(path_total_tokens, 1))
+                cached = (ratio, max(1, path_jf_events))
+                self._schema_jf_ratio_cache[sig] = cached
+
+            ratio, jf_events = cached
+
+        saved_tokens = min(decode_tokens - 2, max(0, int(round(decode_tokens * ratio))))
+        # Each Jump-Forward span still requires 1 batched prefill forward call (charged in iter_ms),
+        # so the net serial decode steps eliminated is saved_tokens - jf_events (clamped >= 0).
+        eff_events = min(jf_events, max(1, saved_tokens // 2)) if saved_tokens > 0 else 0
+        steps_saved = max(0, saved_tokens - eff_events)
+        return saved_tokens, steps_saved, eff_events
 
     # ------------------------------------------------------------------
     # Job Submission (Discrete-Event & Live Cluster Execution)
@@ -495,7 +539,8 @@ class KestrelWorkerEngine:
                 next_tool_rtt_ms=step.tool_rtt_ms,
                 next_tool_result_tokens=list(step.tool_result_tokens),
                 is_final_turn=(p.next_step_idx == len(p.branch.steps) - 1),
-                exposed_reload_ms=outcome.exposed_reload_stall_ms,
+                pending_reload_ms=outcome.exposed_reload_stall_ms,
+                total_exposed_reload_ms=outcome.exposed_reload_stall_ms,
             )
             self._job_branch_specs[seq_id] = (p.job, p.branch, p.next_step_idx, new_tokens)
             self._waiting.append(req)
@@ -520,6 +565,16 @@ class KestrelWorkerEngine:
                 times.append(p.lease_decision.offload_ready_at_ms)
         return min(times) if times else None
 
+    def advance_until(self, target_ms: float, max_iterations: int = 50_000) -> None:
+        """Advance discrete-event worker simulation up to ``target_ms`` (used for multi-worker routing)."""
+        if self.clock_ms >= target_ms:
+            return
+        self._run_loop(stop_at_ms=target_ms, max_iterations=max_iterations)
+        if self.clock_ms < target_ms:
+            self.clock_ms = target_ms
+            self.lease_manager.tick(self.clock_ms)
+            self._resume_ready_tools(self.clock_ms)
+
     def run_until_idle(self, max_iterations: int = 200_000) -> dict[str, Any]:
         """Advance continuous-batching simulation clock until all submitted jobs finish."""
         if not self._waiting and not self._running and not self._paused_tools:
@@ -529,9 +584,15 @@ class KestrelWorkerEngine:
         if self.clock_ms == 0.0 and self._waiting:
             self.clock_ms = min(r.arrival_ms for r in self._waiting)
 
+        self._run_loop(stop_at_ms=None, max_iterations=max_iterations)
+        return self.summary()
+
+    def _run_loop(self, *, stop_at_ms: float | None, max_iterations: int) -> None:
         iterations = 0
         last_failed_state: tuple[int, int, int, int] | None = None
         while (self._waiting or self._running or self._paused_tools) and iterations < max_iterations:
+            if stop_at_ms is not None and self.clock_ms >= stop_at_ms:
+                break
             iterations += 1
 
             # 1. Tick lease manager (completes D2H/H2D DMA + triggers predictive prefetches)
@@ -560,20 +621,35 @@ class KestrelWorkerEngine:
                 ranked = self.scheduler.rank_waiting_queue(arrived, self.pool, self.clock_ms)
                 still_waiting: list[AgentTurnRequest] = []
                 admitted_this_tick = 0
+                allow_demote = self.config.lease.mode in (
+                    LeasePolicyMode.LRU_OFFLOAD,
+                    LeasePolicyMode.KESTREL,
+                    LeasePolicyMode.KESTREL_NO_PREFETCH,
+                )
                 for req in ranked:
                     if len(self._running) >= self.config.scheduler.max_batch_seqs:
                         still_waiting.append(req)
                         continue
+                    evictions_before = self.pool.total_evictions_hbm
                     ok, match, _ = self.pool.attach_sequence(
                         req.seq_id,
                         req.token_ids,
                         self.clock_ms,
                         precomputed_hashes=req.get_block_hashes(self.pool.block_size),
+                        allow_demote_to_host=allow_demote,
                     )
                     if not ok:
                         still_waiting.append(req)
                         continue
                     admitted_this_tick += 1
+                    # Under passive LRU_OFFLOAD, synchronous eviction-time D2H demotion stalls admission
+                    # on the critical path (proactive KESTREL offloads asynchronously during tool pauses!).
+                    if self.config.lease.mode == LeasePolicyMode.LRU_OFFLOAD:
+                        demoted_blks = max(0, self.pool.total_evictions_hbm - evictions_before)
+                        if demoted_blks > 0:
+                            sync_demote_ms = self.hardware.dma_ms(demoted_blks * self.pool.block_size)
+                            req.pending_reload_ms += sync_demote_ms
+                            req.total_exposed_reload_ms += sync_demote_ms
 
                     req.admitted_at_ms = self.clock_ms
                     req.hbm_hit_blocks = match.hbm_hit_count
@@ -585,10 +661,12 @@ class KestrelWorkerEngine:
                     req.prefill_tokens_done = min(cached_tokens, req.total_prompt_tokens)
 
                     # If host blocks weren't already covered by tool resume stall, account reload DMA
-                    if match.host_blocks and req.exposed_reload_ms == 0.0:
-                        req.exposed_reload_ms = self.hardware.dma_ms(
+                    if match.host_blocks and req.pending_reload_ms == 0.0:
+                        extra_dma = self.hardware.dma_ms(
                             len(match.host_blocks) * self.pool.block_size
                         )
+                        req.pending_reload_ms += extra_dma
+                        req.total_exposed_reload_ms += extra_dma
 
                     self.metrics.inc("kv_blocks_hit_hbm", float(match.hbm_hit_count))
                     self.metrics.inc("kv_blocks_hit_host", float(match.host_hit_count))
@@ -606,7 +684,7 @@ class KestrelWorkerEngine:
                             end_ms=self.clock_ms,
                             turn_index=req.turn_index,
                         )
-                    if req.exposed_reload_ms > 0.05:
+                    if req.pending_reload_ms > 0.05:
                         self.tracer.record_event(
                             trace_id=req.trace_id,
                             job_id=req.job_id,
@@ -614,7 +692,7 @@ class KestrelWorkerEngine:
                             worker_id=self.worker_id,
                             kind=SpanKind.KV_RELOAD_DMA,
                             start_ms=self.clock_ms,
-                            end_ms=self.clock_ms + req.exposed_reload_ms,
+                            end_ms=self.clock_ms + req.pending_reload_ms,
                             turn_index=req.turn_index,
                             metadata={"host_blocks": match.host_hit_count},
                         )
@@ -634,6 +712,9 @@ class KestrelWorkerEngine:
                         nxt = min(p.tool_ready_at_ms for p in self._paused_tools.values())
                     else:
                         break
+                if stop_at_ms is not None and nxt > stop_at_ms:
+                    self.clock_ms = stop_at_ms
+                    break
                 self.clock_ms = max(self.clock_ms + 0.1, nxt)
                 continue
 
@@ -643,12 +724,13 @@ class KestrelWorkerEngine:
             prefill_step_ms = 0.0
             decode_seqs: list[AgentTurnRequest] = []
 
-            # First honor any exposed reload stall on newly admitted sequences
+            # First honor any pending exposed reload stall on newly admitted sequences
+            # (never zero out total_exposed_reload_ms so final TurnExecutionResult stays accurate!)
             reload_wait_ms = 0.0
             for req in self._running:
-                if req.exposed_reload_ms > 0.0 and req.first_token_at_ms is None:
-                    reload_wait_ms = max(reload_wait_ms, req.exposed_reload_ms)
-                    req.exposed_reload_ms = 0.0
+                if req.pending_reload_ms > 0.0 and req.first_token_at_ms is None:
+                    reload_wait_ms = max(reload_wait_ms, req.pending_reload_ms)
+                    req.pending_reload_ms = 0.0
 
             # Chunked Prefill phase within token budget
             for req in self._running:
@@ -682,6 +764,24 @@ class KestrelWorkerEngine:
                 elif req.is_prefill_complete:
                     decode_seqs.append(req)
 
+            # Plan Jump-Forward batched prefill cost BEFORE advancing clock (no zero-cost teleportation!)
+            jf_pending: list[tuple[AgentTurnRequest, int, int, int, float]] = []
+            jump_forward_prefill_ms = 0.0
+            for req in decode_seqs:
+                if req.decode_tokens_done == 0 and req.has_structured_tool_call:
+                    saved_toks, saved_steps, jf_events = self._estimate_jump_forward_savings(
+                        req.decode_tokens_target, req.tool_schema
+                    )
+                    if saved_toks > 0:
+                        total_ctx = req.total_prompt_tokens + req.decode_tokens_done + saved_toks
+                        # Charge full multi-token prefill compute for the fast-forwarded tokens
+                        jf_ms = self.hardware.prefill_ms(saved_toks, total_ctx)
+                        # Account for per-span launch overhead when multiple singular spans occur
+                        if jf_events > 1:
+                            jf_ms += (jf_events - 1) * (self.hardware.prefill_base_ms * 0.5)
+                        jump_forward_prefill_ms += jf_ms
+                        jf_pending.append((req, saved_toks, saved_steps, jf_events, jf_ms))
+
             # Continuous-batching Decode phase
             decode_step_ms = 0.0
             if decode_seqs:
@@ -690,10 +790,51 @@ class KestrelWorkerEngine:
                 )
                 decode_step_ms = self.hardware.decode_step_ms(len(decode_seqs), total_attended)
 
-            iter_ms = max(0.5, reload_wait_ms + prefill_step_ms + decode_step_ms)
+            iter_ms = max(0.5, reload_wait_ms + prefill_step_ms + jump_forward_prefill_ms + decode_step_ms)
             self.clock_ms = step_start_ms + iter_ms
 
-            # Advance decode progress (applying Jump-Forward reduction on structured tool calls)
+            # Apply planned Jump-Forward token injections and record spans with honest prefill durations
+            jf_cursor_ms = step_start_ms + reload_wait_ms + prefill_step_ms
+            for req, saved_toks, saved_steps, jf_events, jf_ms in jf_pending:
+                req.jump_forward_tokens_saved = saved_toks
+                req.jump_forward_steps_saved = saved_steps
+                req.jump_forward_prefill_ms = jf_ms
+                req.decode_tokens_done += saved_toks
+                jf_ids = [1000 + (i % 64) for i in range(saved_toks)]
+                self.pool.append_tokens(
+                    req.seq_id,
+                    jf_ids,
+                    self.clock_ms,
+                    allow_demote_to_host=(
+                        self.config.lease.mode
+                        in (
+                            LeasePolicyMode.LRU_OFFLOAD,
+                            LeasePolicyMode.KESTREL,
+                            LeasePolicyMode.KESTREL_NO_PREFETCH,
+                        )
+                    ),
+                )
+                self.metrics.inc("jump_forward_tokens_skipped", float(saved_toks))
+                self.metrics.inc("jump_forward_steps_saved", float(saved_steps))
+                self.tracer.record_event(
+                    trace_id=req.trace_id,
+                    job_id=req.job_id,
+                    seq_id=req.seq_id,
+                    worker_id=self.worker_id,
+                    kind=SpanKind.JUMP_FORWARD,
+                    start_ms=jf_cursor_ms,
+                    end_ms=jf_cursor_ms + jf_ms,
+                    turn_index=req.turn_index,
+                    metadata={
+                        "tokens_fast_forwarded": saved_toks,
+                        "decode_steps_saved": saved_steps,
+                        "jump_events": jf_events,
+                        "prefill_cost_ms": round(jf_ms, 2),
+                    },
+                )
+                jf_cursor_ms += jf_ms
+
+            # Advance decode progress
             finished_now: list[AgentTurnRequest] = []
             for req in decode_seqs:
                 if req.first_token_at_ms is None:
@@ -701,37 +842,23 @@ class KestrelWorkerEngine:
                     ttft = max(0.0, req.first_token_at_ms - req.arrival_ms)
                     self.metrics.observe("ttft_ms", ttft)
 
-                # Apply Jump-Forward once on first decode step for structured tool outputs
-                if req.decode_tokens_done == 0 and req.has_structured_tool_call:
-                    saved_toks, saved_steps = self._estimate_jump_forward_savings(
-                        req.decode_tokens_target, req.tool_schema
-                    )
-                    if saved_toks > 0:
-                        req.jump_forward_tokens_saved = saved_toks
-                        req.jump_forward_steps_saved = saved_steps
-                        req.decode_tokens_done += saved_toks
-                        # Synthetic deterministic tokens appended into KV pool in 1 batch
-                        jf_ids = [1000 + (i % 64) for i in range(saved_toks)]
-                        self.pool.append_tokens(req.seq_id, jf_ids, self.clock_ms)
-                        self.metrics.inc("jump_forward_tokens_skipped", float(saved_toks))
-                        self.metrics.inc("jump_forward_steps_saved", float(saved_steps))
-                        self.tracer.record_event(
-                            trace_id=req.trace_id,
-                            job_id=req.job_id,
-                            seq_id=req.seq_id,
-                            worker_id=self.worker_id,
-                            kind=SpanKind.JUMP_FORWARD,
-                            start_ms=step_start_ms,
-                            end_ms=step_start_ms + 0.8,
-                            turn_index=req.turn_index,
-                            metadata={"tokens_fast_forwarded": saved_toks},
-                        )
-
                 # Standard single decode token advance
                 if req.decode_tokens_done < req.decode_tokens_target:
                     req.decode_tokens_done += 1
                     tok_id = 2000 + ((hash(req.seq_id) + req.turn_index * 131 + req.decode_tokens_done) % 4096)
-                    self.pool.append_tokens(req.seq_id, [tok_id], self.clock_ms)
+                    self.pool.append_tokens(
+                        req.seq_id,
+                        [tok_id],
+                        self.clock_ms,
+                        allow_demote_to_host=(
+                            self.config.lease.mode
+                            in (
+                                LeasePolicyMode.LRU_OFFLOAD,
+                                LeasePolicyMode.KESTREL,
+                                LeasePolicyMode.KESTREL_NO_PREFETCH,
+                            )
+                        ),
+                    )
 
                 if req.decode_tokens_done >= req.decode_tokens_target:
                     req.completed_at_ms = self.clock_ms
@@ -753,8 +880,6 @@ class KestrelWorkerEngine:
             self.metrics.set_gauge("hbm_utilization", self.pool.hbm_utilization)
             self.metrics.set_gauge("host_utilization", self.pool.host_utilization)
             self.metrics.set_gauge("active_leases", float(self.lease_manager.active_lease_count))
-
-        return self.summary()
 
     def _on_turn_completed(self, req: AgentTurnRequest, now_ms: float) -> None:
         first_tok = req.first_token_at_ms or now_ms
@@ -789,8 +914,8 @@ class KestrelWorkerEngine:
                 turn_index=req.turn_index,
                 worker_id=self.worker_id,
                 queue_wait_ms=q_wait,
-                exposed_reload_ms=req.exposed_reload_ms,
-                prefill_ms=max(0.0, ttft - q_wait),
+                exposed_reload_ms=req.total_exposed_reload_ms,
+                prefill_ms=max(0.0, ttft - q_wait - req.total_exposed_reload_ms),
                 decode_ms=decode_ms,
                 ttft_ms=ttft,
                 tpot_ms=tpot,
@@ -810,7 +935,20 @@ class KestrelWorkerEngine:
         full_seq_tokens = self.pool.get_sequence_tokens(req.seq_id)
 
         # Register verifier score for Best-of-N speculative branch pruning
+        # Charge genuine Step Verifier / PRM forward-pass overhead (no free oracle!)
         if req.branch_group_id and (step_idx + 1) >= self.config.prune_min_steps:
+            if self.config.enable_branch_pruning:
+                verifier_ms = (
+                    self.config.verifier_forward_ms
+                    if self.config.verifier_forward_ms is not None
+                    else self.hardware.prefill_ms(
+                        self.config.verifier_context_tokens,
+                        req.total_prompt_tokens + req.decode_tokens_done,
+                    )
+                )
+                self.clock_ms = max(self.clock_ms, now_ms) + verifier_ms
+                now_ms = self.clock_ms
+                self.metrics.inc("verifier_overhead_ms", verifier_ms)
             grp = self._branch_scores.setdefault(req.branch_group_id, {})
             grp[req.seq_id] = req.branch_score
             self._maybe_prune_sibling_branches(req.branch_group_id, now_ms)

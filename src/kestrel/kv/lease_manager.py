@@ -159,14 +159,16 @@ class KVLeaseManager:
         st = self.latency.stats(tool_name)
         expected_rtt_ms = st.mean_ms
         private_tokens = private_blocks * self.pool.block_size
-        private_gb = (private_tokens * self.hardware.kv_bytes_per_token) / (1024**3)
 
         dma_ms = self.hardware.dma_ms(private_tokens)
         recompute_ms = self.hardware.prefill_ms(private_tokens, total_context_tokens)
 
-        # 1. PIN cost: HBM byte-second opportunity cost
+        # 1. PIN cost: HBM capacity-share opportunity cost (scale-invariant across pool sizes & models).
+        # Holding a fraction `hbm_share` of the HBM KV pool across E[T_tau] seconds blocks concurrent
+        # admission / forces prefix eviction proportional to marginal pressure lambda_hbm(rho).
+        hbm_share = private_blocks / max(self.pool.hbm_capacity, 1)
         lam_hbm = self._marginal_hbm_cost_per_gb_s(hbm_pressure)
-        j_pin = lam_hbm * private_gb * (expected_rtt_ms / 1000.0)
+        j_pin = lam_hbm * hbm_share * (expected_rtt_ms / 1000.0)
 
         # 2. OFFLOAD cost: exposed reload stall + PCIe overhead + cheap Host DRAM occupancy
         use_prefetch = (
@@ -189,10 +191,11 @@ class KVLeaseManager:
             and self.pool.host_capacity >= private_blocks
         )
         if offload_feasible:
+            host_share = private_blocks / max(self.pool.host_capacity, 1)
             j_offload = (
                 cfg.latency_weight * t_exposed
                 + cfg.pcie_energy_weight * (2.0 * dma_ms)
-                + cfg.host_opp_cost_ms_per_gb_s * private_gb * (expected_rtt_ms / 1000.0)
+                + cfg.host_opp_cost_ms_per_gb_s * host_share * (expected_rtt_ms / 1000.0)
             )
         else:
             j_offload = float("inf")
@@ -208,10 +211,9 @@ class KVLeaseManager:
             action = LeaseAction.PIN_HBM
             trigger_offset_ms = None
         elif cfg.mode == LeasePolicyMode.LRU_OFFLOAD:
-            if hbm_pressure >= cfg.hbm_low_watermark and offload_feasible:
-                action = LeaseAction.OFFLOAD_REACTIVE
-            else:
-                action = LeaseAction.PIN_HBM
+            # Tool-unaware reactive LRU offload: blocks stay evictable in HBM and are passively
+            # demoted to Host DRAM on HBM eviction pressure, then reactively reloaded on resume.
+            action = LeaseAction.OFFLOAD_REACTIVE
             trigger_offset_ms = None
         else:
             # KESTREL or KESTREL_NO_PREFETCH: pick exact argmin of expected cost
@@ -266,22 +268,28 @@ class KVLeaseManager:
             if pb.ref_count == 0 and not pb.active_seqs and not pb.lease_holders:
                 self.pool.force_evict_block(pb.block_id)
 
-        # Partition full blocks into shared prefix vs private suffix
-        shared_ids: list[int] = []
-        private_ids: list[int] = []
-        for idx, b in enumerate(full_blocks):
-            is_shared_prefix = (
-                self.config.enable_shared_prefix_pinning
-                and self.config.mode in (LeasePolicyMode.KESTREL, LeasePolicyMode.KESTREL_NO_PREFETCH)
-                and (b.ref_count > 0 or b.reuse_hits >= 2)
-                and idx < max(1, len(full_blocks) // 2)
-            )
-            if is_shared_prefix:
-                shared_ids.append(b.block_id)
-            else:
-                private_ids.append(b.block_id)
-
+        # Partition full blocks into actively-shared HBM prefix vs offloadable/private suffix.
+        # Only pin blocks currently held by ANOTHER actively running sequence (ref_count > 0)
+        # or hot shared Radix roots when HBM is below the high watermark. When all sibling
+        # branches of a DAG/BoN job are paused on slow tools (ref_count == 0), offloading their
+        # shared blocks once deduplicates Host storage and frees HBM for other concurrent jobs!
         rho = self.pool.hbm_pressure
+        last_shared_idx = -1
+        if self.config.enable_shared_prefix_pinning and self.config.mode in (
+            LeasePolicyMode.KESTREL,
+            LeasePolicyMode.KESTREL_NO_PREFETCH,
+        ):
+            for idx, b in enumerate(full_blocks):
+                actively_shared = b.ref_count > 0
+                hot_radix_root = (
+                    rho < self.config.hbm_high_watermark
+                    and self.pool.radix_children_count(b.prefix_hash) > 1
+                )
+                if actively_shared or hot_radix_root:
+                    last_shared_idx = idx
+        shared_ids = [b.block_id for b in full_blocks[: last_shared_idx + 1]]
+        private_ids = [b.block_id for b in full_blocks[last_shared_idx + 1 :]]
+
         (
             action,
             j_pin,
@@ -298,7 +306,7 @@ class KVLeaseManager:
             hbm_pressure=rho,
         )
 
-        # Pin shared prefix blocks in HBM
+        # Pin actively shared prefix blocks in HBM
         for bid in shared_ids:
             self.pool.pin_block_for_lease(bid, seq_id, now_ms)
 
@@ -307,6 +315,11 @@ class KVLeaseManager:
         if action == LeaseAction.PIN_HBM:
             for bid in private_ids:
                 self.pool.pin_block_for_lease(bid, seq_id, now_ms)
+        elif self.config.mode == LeasePolicyMode.LRU_OFFLOAD:
+            # Passive LRU offload: leave blocks HBM_EVICTABLE so HBM pressure demotes LRU victims
+            # to Host DRAM on demand (tool-unaware, no proactive D2H or predictive H2D prefetch).
+            for bid in private_ids:
+                self.pool.unpin_block_lease(bid, seq_id)
         elif action in (LeaseAction.OFFLOAD_AND_PREFETCH, LeaseAction.OFFLOAD_REACTIVE):
             per_block_dma = dma_ms / max(len(private_ids), 1)
             started_any = False
@@ -378,9 +391,14 @@ class KVLeaseManager:
                 and lease.prefetch_trigger_at_ms is not None
                 and now_ms >= lease.prefetch_trigger_at_ms
             ):
-                # Only trigger prefetch if HBM has headroom (safety valve against thrashing)
-                if self.pool.hbm_utilization >= self.config.prefetch_hbm_headroom_limit:
+                # Only trigger prefetch if pinned HBM occupancy has headroom (safety valve against
+                # thrashing; evictable radix cache blocks are reclaimable and should NOT suppress prefetch!)
+                pinned_ratio = self.pool.hbm_pinned_blocks / max(self.pool.hbm_capacity, 1)
+                if pinned_ratio >= self.config.prefetch_hbm_headroom_limit:
                     continue
+                # Avoid premature prefetch when a burst already fills HBM with active/pinned work;
+                # wait until tool is within the final 1.25 * T_dma window so prefetched blocks arrive
+                # right before resume rather than sitting pinned in HBM unnecessarily.
                 host_blocks = [
                     bid
                     for bid in lease.private_block_ids

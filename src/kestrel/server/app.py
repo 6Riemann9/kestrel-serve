@@ -70,16 +70,16 @@ class AgentRunRequest(BaseModel):
 class BenchmarkRunRequest(BaseModel):
     scale: str = Field(default="fast", pattern="^(fast|standard)$")
     hardware_profile: str = "colab-t4-qwen7b"
-    hbm_blocks: int = Field(default=140, ge=40, le=2048)
-    host_blocks: int = Field(default=1024, ge=128, le=8192)
+    hbm_blocks: int = Field(default=640, ge=64, le=4096)
+    host_blocks: int = Field(default=4096, ge=256, le=16384)
 
 
 def run_policy_ablation_matrix(
     *,
     scale: str = "fast",
     hardware_name: str = "colab-t4-qwen7b",
-    hbm_blocks: int = 140,
-    host_blocks: int = 1024,
+    hbm_blocks: int = 640,
+    host_blocks: int = 4096,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run the 5-policy apples-to-apples ablation benchmark on identical Agentic workloads."""
@@ -123,15 +123,15 @@ def run_policy_ablation_matrix(
                 mode=lease_mode,
                 enable_predictive_prefetch=(lease_mode == LeasePolicyMode.KESTREL),
             ),
-            scheduler=SchedulerConfig(policy=sched_policy, max_batch_tokens=1024, max_batch_seqs=24),
+            scheduler=SchedulerConfig(policy=sched_policy, max_batch_tokens=4096, max_batch_seqs=24),
             enable_jump_forward=jf_en,
             enable_branch_pruning=prune_en,
             seed=seed,
         )
         est = ToolLatencyEstimator()
         est.seed_prior("ast_lookup", 45.0, 10.0)
-        est.seed_prior("doc_search", 320.0, 55.0)
-        est.seed_prior("pytest_sandbox", 820.0, 130.0)
+        est.seed_prior("doc_search", 900.0, 140.0)
+        est.seed_prior("pytest_sandbox", 2200.0, 350.0)
 
         eng = KestrelWorkerEngine("bench-worker-0", cfg, latency_estimator=est)
         for job in copy.deepcopy(jobs):

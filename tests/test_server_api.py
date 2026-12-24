@@ -77,7 +77,7 @@ def test_fastapi_endpoints_end_to_end() -> None:
     assert len(r_chrome.json()["traceEvents"]) > 0
 
     # 5. Live 5-Policy Ablation API
-    r_bench = client.post("/v1/benchmark/run", json={"scale": "fast", "hbm_blocks": 128})
+    r_bench = client.post("/v1/benchmark/run", json={"scale": "fast", "hbm_blocks": 512})
     assert r_bench.status_code == 200
     bench_data = r_bench.json()
     assert len(bench_data["policies"]) == 5
