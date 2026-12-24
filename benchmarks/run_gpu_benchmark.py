@@ -333,7 +333,10 @@ def run_all_gpu_benchmarks(
 
     # Load real HuggingFace Qwen2.5 weights once (zero-copy bound into KestrelPagedQwenEngine)
     hf_tok = AutoTokenizer.from_pretrained(resolved_model)
-    hf_model = AutoModelForCausalLM.from_pretrained(resolved_model, dtype=torch.float16)
+    try:
+        hf_model = AutoModelForCausalLM.from_pretrained(resolved_model, dtype=torch.float16)
+    except TypeError:
+        hf_model = AutoModelForCausalLM.from_pretrained(resolved_model, torch_dtype=torch.float16)
     hf_model.to("cuda")
     hf_model.eval()
 

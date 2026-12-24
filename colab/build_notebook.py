@@ -42,7 +42,7 @@ This notebook runs **100% genuine CUDA GPU benchmarks** for **Kestrel** using re
     cells.append(
         nbf.v4.new_code_cell(
             """# Cell 1: Inspect Colab GPU & install Kestrel + HuggingFace + Triton dependencies
-import os, subprocess, sys, torch
+import importlib, os, subprocess, sys, torch
 
 assert torch.cuda.is_available(), "No CUDA GPU detected! Switch Colab runtime to T4 / L4 / A100."
 gpu_name = torch.cuda.get_device_name(0)
@@ -60,9 +60,16 @@ if not os.path.exists("pyproject.toml"):
         subprocess.run(["git", "-C", REPO_DIR, "pull", "--ff-only"], check=False)
     os.chdir(REPO_DIR)
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-e", ".[gpu,dev]", "jsonschema"])
-import triton
-print(f"Kestrel ready in {os.getcwd()} | Triton {triton.__version__}")
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "fastapi", "uvicorn", "jsonschema", "transformers", "accelerate"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
+# Ensure active Colab IPython kernel immediately sees editable src/ without kernel restart
+for p in (os.path.abspath("src"), os.path.abspath(".")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+importlib.invalidate_caches()
+
+import kestrel, triton
+print(f"Kestrel {kestrel.__file__} ready in {os.getcwd()} | Triton {triton.__version__}")
 """
         )
     )

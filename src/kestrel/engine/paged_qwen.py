@@ -191,10 +191,10 @@ class KestrelPagedQwenEngine:
             resolved_dtype = torch.float32
 
         hf_tok = AutoTokenizer.from_pretrained(model_id)
-        hf_model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            dtype=resolved_dtype,
-        )
+        try:
+            hf_model = AutoModelForCausalLM.from_pretrained(model_id, dtype=resolved_dtype)
+        except TypeError:
+            hf_model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=resolved_dtype)
         hf_model.to(resolved_dev)
         engine = cls(
             hf_model,
