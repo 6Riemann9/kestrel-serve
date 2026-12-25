@@ -1,6 +1,6 @@
 # Kestrel Architecture Deep Dive
 
-> **Kestrel** splits cleanly into two explicit layers: (1) a **Core GPU Runtime** executing real HuggingFace `Qwen2.5` weights directly on a physical Paged KV HBM pool with Triton PagedAttention kernels and 3-stream async Pinned-Host DMA (`--backend hf`), and (2) a **Discrete-Event Cluster & Scheduling Simulator** evaluating multi-worker routing, KV leasing, DAG scheduling, and Best-of-N pruning policies (`--backend sim`).
+> **Kestrel** splits cleanly into two layers sharing one single-source-of-truth KV lease cost formulation (`evaluate_lease_costs`): (1) a **Core GPU Runtime** executing real HuggingFace `Qwen2.5` weights directly on a physical Paged KV HBM pool with fused SDPA full prefill, 2-stage Split-KV Triton FlashDecoding, physical Radix prefix caching, CoW fork, continuous batching (`decode_batch`), and 3-stream async Pinned-Host DMA (`--backend hf`), and (2) a **Discrete-Event Cluster & Scheduling Simulator** (`--backend sim`).
 
 ---
 
@@ -8,17 +8,21 @@
 
 ```mermaid
 flowchart TB
-    Client["OpenAI API / Agent Client"] --> GW["FastAPI Gateway & SSE Streamer\n(execution_mode: hf_paged_runtime | simulator)"]
+    Client["OpenAI API / Agent Client"] --> GW["FastAPI Gateway & True SSE Streamer\n(execution_mode: hf_paged_runtime | simulator)"]
 
-    GW -- "--backend hf" --> Live["Layer 1: LiveHFPagedRuntime (Real GPU / CPU Weights)"]
+    GW -- "--backend hf" --> Live["Layer 1: LiveHFPagedRuntime (Real GPU)"]
     GW -- "--backend sim" --> Router["Layer 2: PrefixAffinityRouter\n(Incremental O(|delta|) Prefix Directory)"]
 
     subgraph Live["Core GPU Runtime"]
-        Qwen["KestrelPagedQwenEngine\n(Zero-Copy Qwen2ForCausalLM Weight Binding)"]
-        Triton["Triton PagedAttention Kernels\n(_store_kv_paged · decode · prefill)"]
+        BatchLoop["Continuous Batching Loop\n(Decode-Headroom Admission · Resume Priority\nNon-Blocking Event.query Poll · decode_batch)"]
+        Qwen["KestrelPagedQwenEngine\n(Zero-Copy Qwen2ForCausalLM · Physical Radix Cache · CoW Fork)"]
+        Attn["Hybrid Attention Engine\n(Fused SDPA Cold Prefill + 2-Stage Split-KV Triton PagedAttn)"]
         DMA["CUDAPagedKVOffloader\n(6D Block-First Pool · Coalesced Run DMA\nPer-Seq last_compute_event · d2h/h2d Streams)"]
-        FSM["ConstrainedDecoder\n(Cached 152K Vocab Index · Jump-Forward\nOptional xgrammar Backend)"]
-        Qwen <--> Triton
+        FSM["ConstrainedDecoder\n(GPU Index-Select Mask · Jump-Forward · Optional xgrammar)"]
+        LeaseShared["evaluate_lease_costs()\n(Shared 3-Way Cost Model)"]
+        BatchLoop --> Qwen
+        BatchLoop <--> LeaseShared
+        Qwen <--> Attn
         Qwen <--> DMA
         Qwen <--> FSM
     end
@@ -31,7 +35,7 @@ flowchart TB
         Sched["CriticalPathDAGScheduler\n(CP Slack + Barrier Straggler + KV Locality)"]
         Batch["ChunkedPrefill + ContinuousBatch Loop"]
         Pool["PagedRadixKVPool\n(O(1) Bucketed LRU + CoW Fork + Prefix Deltas)"]
-        Lease["KVLeaseManager\n(Tool-RTT Quantiles -> PIN / OFFLOAD / EVICT)"]
+        Lease["KVLeaseManager -> evaluate_lease_costs()"]
         Pruner["SpeculativeBranchPruner\n(Explicit Verifier Forward Cost + KV Reclaim)"]
         Sched --> Batch
         Batch <--> Pool
@@ -46,101 +50,61 @@ flowchart TB
 
 ---
 
-## 2. Core GPU Runtime: Triton PagedAttention & Zero-Copy Physical KV Pool
+## 2. Core GPU Runtime (`paged_attention.py`, `paged_qwen.py`, `live_runtime.py`)
 
-### 2.1 Zero-Duplicate-HBM Block-First Memory Layout (`cuda_offload.py` & `paged_attention.py`)
+### 2.1 Hybrid Attention: Fused SDPA Full Prefill + 2-Stage Split-KV Triton FlashDecoding
 
-A common pitfall when adding KV offloading onto HuggingFace `transformers` is pre-allocating a GPU pool while also keeping HuggingFace's `DynamicCache` alive—doubling peak HBM usage and triggering thousands of tiny per-layer copies. Kestrel eliminates this in two paths:
+Running a naive single-stage `16×16` tiled Triton kernel for cold 4K full prefill leaves significant Tensor Core throughput on the table (`~1,704 tok/s` vs `~5,067 tok/s` native SDPA on Tesla T4), and launching `(num_seqs=1, num_heads=12)` CTAs for decode or short resume chunks leaves most SMs idle. Kestrel mirrors modern serving engines (vLLM / FlashInfer) by routing each regime to the right kernel while keeping KV exclusively in the single physical `hbm_pool`:
 
-1. **Primary Paged Path (`KestrelPagedQwenEngine` + `paged_attention.py`)**:
-   - Pre-allocates a single 6D physical GPU KV tensor and matching page-locked (`pin_memory=True`) Host DRAM tensor:
-     `[num_blocks, num_layers, 2 (K/V), num_kv_heads, block_size, head_dim]`
-   - Binds directly to any HuggingFace `Qwen2ForCausalLM` weight tensors without duplicating weights.
-   - Each transformer layer accesses zero-copy strided views `k_cache = hbm_pool[:, layer_idx, 0]` and `v_cache = hbm_pool[:, layer_idx, 1]`.
-   - Custom CUDA Triton kernels (`_store_kv_paged_kernel`, `_paged_attention_prefill_kernel`, `_paged_attention_decode_kernel`) read and write directly through `block_tables[seq, logical_block] -> physical_hbm_slot` with native GQA head-group mapping (`kv_head = q_head // num_kv_groups`).
-   - Offloading frees the actual physical HBM slot indices back to the free list so other concurrent sessions can immediately reuse them; prefetching can reload into **any arbitrary free physical HBM slot** and updates `block_table` transparently (**bit-exact `max_abs_logit_diff == 0.0`** verified on CPU and Tesla T4).
-2. **Generic HuggingFace Path (`PinnedHostKVPool` + `KestrelOffloadableCache` in `hf_backend.py`)**:
-   - For arbitrary non-Qwen `transformers` models, pre-allocates pinned buffers **only on Host DRAM** (zero duplicate GPU pool) and asynchronously copies each layer's `(K, V)` directly from the HF cache on `d2h_stream`, dropping GPU references once `cuda.Event` completes.
+1. **Cold Full Prefill (`past_len == 0`)**: Writes K/V into `hbm_pool` via `_store_kv_paged_kernel`, then immediately invokes fused `F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)` on the contiguous `(q, k, v)` tensors — reaching **`5,648 tok/s`** on Tesla T4 (`10.3%` faster than HF's `5,067 tok/s` due to zero DynamicCache concatenation overhead).
+2. **Paged Decode (`q_len == 1`) & Incremental Resume / Jump-Forward (`past_len > 0`)**: Dispatches 2-stage **Split-KV FlashDecoding Triton kernels** (`_paged_attention_decode_splitk_stage1` / `_paged_attention_prefill_splitk_stage1` + `_paged_attention_decode_splitk_stage2`) partitioning long KV caches across `8–16` parallel CTA splits per head with exact log-sum-exp reduction to saturate all GPU SMs.
 
-### 2.2 Achieving 99.2% True 3-Stream CUDA Overlap (`Compute || D2H || H2D`)
+### 2.2 Physical HBM Radix Prefix Cache, CoW Fork & Shared-Prefix Offload Protection
 
-Real `torch.profiler` runs on NVIDIA Tesla T4 exposed two subtle synchronization traps that initially collapsed overlap to `0.0%`:
+`KestrelPagedQwenEngine` maintains a live physical prefix table (`_prefix_entries` keyed by chained 64-bit `blake2b` `compute_next_block_hash`) backed by an O(1) `_prefix_lru: OrderedDict[int, int]` for unreferenced (`ref_count == 0`) blocks:
+- **Zero-Recompute Prefix Hits**: Matching leading sealed full blocks increments `ref_count`, removes them from `_prefix_lru` before allocating miss blocks (preventing self-eviction), and prefills only the suffix (`184.7 ms → 56.7 ms` on Tesla T4 for a `1024`-tok shared system prompt, `3.26×`).
+- **Zero-Copy CoW `fork_sequence()`**: Parallel DAG and Best-of-N branches share all sealed full prefix blocks via `ref_count += 1` while allocating private copies only for an unsealed partial tail block (at most 1 block).
+- **Shared-Prefix Protection on Tool Offload**: `offload_sequence_async(seq_id, keep_shared_prefix=True)` keeps leading blocks with `ref_count > 1` pinned in HBM and transfers only private suffix blocks via coalesced contiguous-run DMA (`11.76 GB/s` D2H, `11.01 GB/s` H2D on Tesla T4).
+- **Early-Return Cancel Fast-Path**: If a tool finishes while D2H is still in flight, `cancel_offload_and_resume()` retains the intact HBM blocks (`0 ms` H2D stall) and defers host slot recycling via `_orphaned_d2h` until `cuda_event.query()` confirms DMA completion.
 
-1. **Per-Layer `.item()` Sync Bubbles**: Calling `int(query_lens.max().item())` inside every layer's `paged_attention_prefill` forced 28 host-device stalls per forward pass, preventing CPU dispatch from racing ahead to launch DMA streams while the GPU remained busy. Passing Python `max_q_len` explicitly removes all per-layer GPU→CPU syncs.
-2. **Per-Sequence CUDA Event Tracking**: Waiting `d2h_stream.wait_event(global_compute_stream_event)` serialized sequence A's offload behind sequence B's newly queued prefill. Recording a dedicated `seq.last_compute_event` on the Compute Stream at the end of each sequence's forward pass allows `d2h_stream` to wait **only** on the offloaded sequence's own producer kernels, while `h2d_stream` runs full-duplex in parallel beneath unrelated Compute Stream kernels.
-3. **Contiguous-Run DMA Coalescing**: `_coalesce_slot_runs()` merges contiguous `(src, dst)` block pairs so a 128-block (`56 MB`) sequence moves across all 28 layers in just a handful of large pinned DMA transactions (`10.82 GB/s` D2H, `10.26 GB/s` H2D on Tesla T4) rather than thousands of per-layer launches.
+### 2.3 Continuous Batching, Decode-Headroom Admission & Non-Blocking Reclamation
 
----
+`LiveHFPagedRuntime` schedules all concurrent `/v1/chat/completions` (sync & true token-by-token SSE) and `/v1/agent/run` (`react`, `parallel_dag`, `bon_pruned`) requests in one asynchronous step loop:
+1. **Non-Blocking Offload Reclamation**: Every tick calls `engine.poll_background_transfers()` (`cuda_event.query()`) to return completed D2H HBM slots with zero CPU/GPU stall.
+2. **Decode-Headroom Admission Reservation & Resume Priority**: Before admitting a waiting prefill/resume, the scheduler computes `_estimate_needed_hbm_blocks(req)` + `_reserved_decode_headroom_blocks()` (the exact upper bound required by all active decodes to finish without OOMing across 16-token block boundaries). In-flight `continue_existing` resumes are prioritized ahead of cold prefills to prevent Banker's-algorithm deadlocks under tight KV budgets.
+3. **True Batched Decode (`decode_batch`) & Live SSE**: Active sequences execute together in a single `engine.decode_batch(batch_sids, batch_tids)` call (reaching `max_decode_batch_size = 10` in the 12-session T4 benchmark), pushing each decoded piece immediately to per-request `asyncio.Queue` streams.
 
-## 3. Physical KV Block Tier State Machine & O(1) Radix Pool (`radix_pool.py`)
+### 2.4 Sustained 3-Stream CUDA Overlap (`Compute || D2H || H2D`)
 
-Every logical KV block (`block_size = 16` tokens) transitions through a 7-state residency machine enforced in `src/kestrel/kv/block.py` and `src/kestrel/kv/radix_pool.py`:
-
-```mermaid
-stateDiagram-v2
-    [*] --> HBM_ACTIVE : attach_sequence / append_tokens
-    HBM_ACTIVE --> HBM_PINNED : Tool Pause (PIN_HBM or Shared Prefix)
-    HBM_ACTIVE --> OFFLOADING : Tool Pause (OFFLOAD -> D2H DMA)
-    HBM_ACTIVE --> HBM_EVICTABLE : Sequence Finish / EVICT Lease
-    HBM_PINNED --> HBM_ACTIVE : Tool Resume (0ms stall)
-    HBM_PINNED --> HBM_EVICTABLE : Lease Released / TTL Expired
-    OFFLOADING --> HBM_ACTIVE : Early Tool Return (Cancel D2H, 0ms stall)
-    OFFLOADING --> HOST_PINNED : D2H DMA Complete (HBM slot freed)
-    HOST_PINNED --> PREFETCHING : Predictive Prefetch Trigger (H2D DMA)
-    HOST_PINNED --> HBM_ACTIVE : On-Demand Reactive Reload (T_dma stall)
-    PREFETCHING --> HBM_PINNED : H2D Complete before Tool Return
-    PREFETCHING --> HBM_ACTIVE : Tool Return during H2D (wait rem DMA only)
-    HBM_EVICTABLE --> HBM_ACTIVE : Radix Prefix Cache Hit
-    HBM_EVICTABLE --> EVICTED : O(1) LRU Leaf Eviction (unbind prefix hash)
-    HOST_PINNED --> EVICTED : Host LRU Eviction / Branch Pruned
-```
-
-### Data Structure Complexity & Correctness Invariants
-
-- **O(1) Bucketed LRU Eviction & Accounting**:
-  - `PagedRadixKVPool` maintains four `OrderedDict` LRU buckets (`_hbm_evict_leaves`, `_hbm_evict_internal`, `_host_evict_shadows`, `_host_evict_only`) plus an O(1) `_hbm_pinned_ids` set.
-  - `_allocate_hbm_slot()` pops directly from the leaf-first `OrderedDict` in **O(1)** amortized time instead of scanning/sorting the block table (`O(N log N)`), and `hbm_pinned_blocks` / `hbm_evictable_count` read in **O(1)**.
-- **Incremental Prefix Directory Sync (`O(|delta|)`)**:
-  - Prefix block inserts/evictions record changed hashes into `_dirty_added_hashes` / `_dirty_removed_hashes`; `PrefixAffinityRouter.apply_worker_delta()` consumes `drain_prefix_deltas()` incrementally rather than deep-copying the full prefix table before every route decision.
-- **Zero Stale Prefix Hash Collisions & Self-Eviction Guard**:
-  - Chained 64-bit `blake2b` digests `H_i = blake2b(H_{i-1} || tokens[i*P:(i+1)*P])` are verified against exact `token_ids` tuples; evicted blocks synchronously unbind from `_prefix_index` and `_radix_children`.
-  - Admission verifies `free_hbm + (evictable_hbm - evictable_promoted) >= needed_new_blocks` so promoted prefix blocks are never self-evicted to fund the same request's miss blocks.
-  - `fork_sequence()` shares sealed full prefix blocks via `ref_count += 1` (zero-copy CoW) while isolating partial tail blocks.
+- Eliminating per-layer `query_lens.max().item()` CPU-GPU sync bubbles and recording per-sequence `last_compute_event` allows `d2h_stream` to wait only on the offloaded sequence's producer kernels while `h2d_stream` prefetches full-duplex in parallel beneath unrelated Compute Stream kernels (`99.0%` sustained overlap across 4 rounds / 80 DMA ops / 18,984 GPU events on Tesla T4).
 
 ---
 
-## 4. Tool-RTT-Aware KV Lease Cost Formulation (`lease_manager.py`)
+## 3. Single-Source-of-Truth Tool-RTT KV Lease Formulation (`lease_manager.py`)
 
-At a tool-call pause for tool $\tau$ holding $B$ private full blocks ($L = B \cdot P$ tokens, HBM fraction $s_{\text{hbm}} = B / C_{\text{hbm}}$, size $S$ GiB) under effective HBM pressure $\rho = 0.7 \rho_{\text{pinned}} + 0.3 \rho_{\text{total}} \in [0, 1]$:
+Both the GPU runtime (`LiveHFPagedRuntime`) and the cluster simulator (`KVLeaseManager`) call the exact same `evaluate_lease_costs()` function for a sequence holding $B$ private blocks (HBM pool share $s_{\text{hbm}} = B / C_{\text{hbm}}$, tokens $L = B \cdot P$) pausing for tool $\tau$ under HBM pressure $\rho \in [0, 1]$:
 
-$$J_{\text{pin}} = \lambda_{\text{hbm}}(\rho) \cdot s_{\text{hbm}} \cdot \mathbb{E}[T_\tau]$$
+$$J_{\text{pin}} = \lambda_{\text{hbm}}(\rho) \cdot s_{\text{hbm}} \cdot \frac{\mathbb{E}[T_\tau]}{1000}$$
 
-$$J_{\text{offload}} = w_{\text{lat}} \cdot \mathbb{E}\big[\max(0, T_{\text{dma}}(L) - \max(0, T_\tau - t_{\text{trigger}}))\big] + w_{\text{pcie}} \cdot 2 T_{\text{dma}}(L) + \lambda_{\text{host}} \cdot S \cdot \mathbb{E}[T_\tau]$$
+$$J_{\text{offload}} = c_{\text{ctrl}} + w_{\text{lat}} \cdot \mathbb{E}\big[\max(0, T_{\text{dma}}(L) - \max(0, T_\tau - t_{\text{trigger}}))\big] + w_{\text{pcie}} \cdot 2 T_{\text{dma}}(L) + \lambda_{\text{host}} \cdot s_{\text{host}} \cdot \frac{\mathbb{E}[T_\tau]}{1000}$$
 
-$$J_{\text{evict}} = (w_{\text{lat}} + w_{\text{compute}}) \cdot \Big(\alpha_0 + \frac{L}{\mathrm{TPS}_{\text{prefill}}} \cdot 1000 + \alpha_2 \frac{L \cdot L_{\text{ctx}}}{10^6}\Big)$$
+$$J_{\text{evict}} = (w_{\text{lat}} + w_{\text{compute}}) \cdot T_{\text{prefill}}(L, L_{\text{ctx}})$$
 
-- **Topology-Based Shared Prefix Pinning**: Only prefix blocks actively shared in the live Radix tree (`ref_count > 0` after detaching the pausing sequence, or branched shared Radix ancestors) are pinned in HBM; private suffix blocks are evaluated purely by the 3-way cost model.
-- **Predictive H2D Prefetch Safety Valve**: Triggers at $t_{\text{trigger}} = \max(T_{\text{dma}}, \hat{q}_{0.35}(\tau) - T_{\text{dma}})$ only while `pinned_ratio < prefetch_hbm_headroom_limit`, allowing prefetches to reclaim idle evictable cache cleanly without causing pin deadlock.
-- **Early Tool Return Fast-Path**: If a tool finishes while blocks are still `OFFLOADING`, D2H is cancelled and the intact HBM copy resumes with `0 ms` stall.
-
----
-
-## 5. Fast Cached Tokenizer & Compressed FSM Jump-Forward (`decoding/`)
-
-1. **Fast Disk-Cached `HFTokenizerAdapter` (`tokenizer.py`)**:
-   - Instead of invoking `hf_tokenizer.decode([tid])` 151,665 times on startup, Kestrel inspects `get_vocab()` once and decodes Byte-Level BPE (`Ġ`/`Ċ` byte table) or SentencePiece (`▁`) tokens in bulk, persisting the compiled piece table + first-character index atomically to `~/.cache/kestrel/tokenizer_index/`.
-   - On `Qwen2.5-1.5B-Instruct` (`151,665` tokens): **`403.4 ms` cold build**, **`217.8 ms` warm cache load**.
-2. **Compressed CharDFA & Jump-Forward (`json_schema_fsm.py` & `constrained_decoder.py`)**:
-   - Compiles JSON Schema (`object`, `string`, `enum` trie, `integer`, `number`, `boolean`, `array`) to a deterministic `CharDFA`.
-   - `get_singular_chain(state)` compresses out-degree-1 forced spans (JSON keys, delimiters, unambiguous enum suffixes) and injects all tokens in **one batched KV prefill forward pass**, cutting `Qwen2.5-1.5B-Instruct` GPU wall-clock time by **`2.31×–2.66×`** while maintaining 100% `jsonschema` validity.
-   - Supports `backend="xgrammar"` as an optional production grammar backend when `xgrammar` is installed.
+- **Little's Law Calibration**: $\lambda_{\text{hbm}}(\rho)$ scales in `ms` per HBM-pool-share-second (`base = 110`, convex pressure gain `+420` above `hbm_high_watermark = 0.72`), reflecting the real serving capacity forfeited when locking HBM across long tool pauses, while $c_{\text{ctrl}} = 3.0\text{ ms}$ accounts for round-trip stream/event/slot-rebind overhead so fast tools (`~20–50 ms`) cleanly choose `PIN_HBM` and long tools (`> 300 ms`) choose `OFFLOAD_AND_PREFETCH`.
+- **Operating Regimes**: Under severe queueing saturation (15–20s queue wait), DMA savings are smaller than queueing jitter and gains come primarily from HBM freeing + DAG scheduling + Jump-Forward + Branch Pruning; under moderate load with large KV caches (32B-scale `~1 GB` KV, `~42 ms` DMA) or tight HBM concurrency, `Lease + Predictive Prefetch` directly cuts exposed reload stalls by `43–53%` and P95 resume latency by `24%` over passive `LRU_OFFLOAD`.
 
 ---
 
-## 6. Critical-Path DAG Scheduler & Multi-Worker Prefix-Affinity Router
+## 4. GPU-Side Constrained Decoding & Jump-Forward (`decoding/`)
 
-- **Worker Scheduler (`scheduler.py`)**:
-  $$\mathrm{Score}(r) = w_{\text{cp}} \cdot \frac{\mathrm{CP}_{\text{rem}}(r)}{\max(\mathrm{Slack}(r), 50)} + w_{\text{barrier}} \cdot \mathbb{I}[\text{fanout}>1] \cdot \frac{n_{\text{done}}}{n_{\text{total}}} + w_{\text{kv}} \cdot \frac{L_{\text{hbm\_hit}}}{L_{\text{total}}} + w_{\text{age}} \cdot \text{Wait}_s$$
-- **Cluster Router (`prefix_router.py`)**:
-  $$\hat{T}(r, w) = \hat{T}_{\text{queue}}(w) + T_{\text{prefill}}(L_{\text{miss}}, L) + T_{\text{dma}}(L_{\text{host}}) + P_{\text{overload}} \cdot \left(\frac{\max(0, \rho_w - \rho_{\text{hi}})}{1 - \rho_{\text{hi}}}\right)^2$$
-  Maintains `85.6%` prefix hit rate across 4 real worker replicas while keeping load imbalance at `1.86×` (vs `87.0×` hotspot spike under prefix Consistent-Hash).
+1. **Fast Disk-Cached `HFTokenizerAdapter` (`tokenizer.py`)**: Bulk-decodes Byte-Level BPE / SentencePiece vocabularies once from `get_vocab()` and atomically persists the first-character index to `~/.cache/kestrel/tokenizer_index/`.
+2. **GPU Index-Select Logit Masking (`constrained_decoder.py`)**: `select_next_token_torch(logits_1d, state)` caches per-state `LongTensor` allowed token indices on GPU, gathers only valid logits via `index_select`, computes `argmax` on device, and transfers a **single 4-byte integer** to CPU (zero 152K-vocab D2H copies).
+3. **Singular-Chain Jump-Forward**: `CharDFA.get_singular_chain(state)` injects forced multi-token spans via batched `append_and_prefill`, yielding genuine de-inflated GPU wall-clock speedups of **`1.59×–1.83×`** on `Qwen2.5-1.5B-Instruct` with `100%` JSON Schema validity. Optional `backend="xgrammar"` is supported when `xgrammar` is installed.
+
+---
+
+## 5. Simulator Radix Pool, DAG Scheduler & Multi-Worker Router
+
+- **O(1) Bucketed LRU Radix Pool (`radix_pool.py`)**: Four `OrderedDict` LRU buckets (leaf/internal HBM, shadow/host-only Host) + O(1) `_hbm_pinned_ids` + `drain_prefix_deltas()`.
+- **O(|delta|) Prefix-Affinity Router (`prefix_router.py`)**: Consumes incremental block add/remove deltas from workers and balances prefix locality against convex overload spill (`85.6%` hit rate at `1.86×` imbalance vs `87.0×` hotspot spike for prefix Consistent-Hash).
+- **Critical-Path DAG Scheduler (`scheduler.py`)**: Prioritizes join-barrier stragglers and high-KV-locality resumes with linear wait-age anti-starvation.
