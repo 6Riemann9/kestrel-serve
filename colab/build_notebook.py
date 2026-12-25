@@ -1,4 +1,4 @@
-"""Generate and syntax-validate ``colab/kestrel_gpu_benchmark.ipynb``."""
+"""Generate and syntax-validate ``colab/kestrel_gpu_benchmark.ipynb`` for Official vLLM V1 Benchmarks."""
 
 from __future__ import annotations
 
@@ -18,30 +18,33 @@ def build_notebook(out_path: Path) -> None:
         },
         "language_info": {"name": "python", "version": "3.12"},
         "accelerator": "GPU",
-        "colab": {"gpuType": "T4", "provenance": []},
+        "colab": {"gpuType": "L4", "provenance": []},
     }
 
     cells = []
 
     cells.append(
         nbf.v4.new_markdown_cell(
-            """# Kestrel — True PagedAttention & Dual-Stream CUDA Offload GPU Benchmark (Colab T4 / L4 / A100)
+            """# Kestrel — Official vLLM V1 Out-of-Tree KV Offload Policy & OpenAI Proxy Benchmark (Colab L4 / A100 / T4)
 
-This notebook runs **100% genuine CUDA GPU benchmarks** for **Kestrel** using real HuggingFace `Qwen2.5` weights, **zero-copy Triton PagedAttention kernels** reading/writing directly against `CUDAPagedKVOffloader.hbm_pool` (zero `DynamicCache` duplication!), and real dual-stream `pin_memory()` PCIe DMA:
+This notebook reproduces **100% genuine industrial benchmarks against official unmodified `vLLM >= 0.35.0`** using full natural GPU VRAM (`--gpu-memory-utilization 0.90`, zero artificial GPU shrinkage):
 
-1. **Experiment A — CUDA Graph Decode, Triton Split-KV Parity, Early-Return D2H Cancel & Coalesced PCIe DMA**: Verifies `KestrelPagedQwenEngine` matches native HuggingFace `Qwen2ForCausalLM` SDPA logits, benchmarks **4K FP16 & B=8 Batched Decode** (HF Native SDPA vs Kestrel Eager Split-KV vs Bucketed `torch.cuda.CUDAGraph` + effective HBM GB/s), proves **bit-exact continuation (`max_abs_diff == 0.0`)** after both relocated offload and mid-flight D2H early-return cancel, and measures real coalesced D2H/H2D GB/s.
-2. **Experiment B — Multi-Session Concurrency Anti-OOM (12× 2K-tok Agents) & Resume TTFT Sweep (`512–4096` tok)**: Demonstrates `PIN_ALL` hitting real HBM pool OOM at 4 concurrent sessions while Kestrel finishes all 12 sessions with **0 OOM** and slashes Resume TTFT vs `Evict + Recompute` and `Reactive H2D Reload`.
-3. **Experiment C — Genuine `torch.profiler` Dual-Stream Overlap Capture**: Captures real CUDA kernels (`Compute Stream`) running concurrently with async `D2H` & `H2D` PCIe transfers (`d2h_stream` / `h2d_stream`), exports a Perfetto/Chrome Trace JSON, and renders a verified multi-stream GPU timeline PNG directly from the real profiler events.
-4. **Experiment D — Real `Qwen2.5` Jump-Forward Wall-Clock Speedup & 152K `HFTokenizerAdapter` Cache Benchmark**: Benchmarks real GPU wall-clock speedup on 100% schema-validated JSON tool calls plus cold/warm disk-cached tokenizer startup.
+- On **L4 (24 GB) / A100 (40 GB)**: Runs unquantized **BF16 `Qwen/Qwen2.5-7B-Instruct`** (`~4.85 GiB` / `~80K` tokens natural GPU KV cache on L4).
+- On **T4 (16 GB)**: Automatically switches to **`Qwen/Qwen2.5-7B-Instruct-AWQ`**.
 
-> **Colab Setup**: Choose **Runtime → Change runtime type → T4 GPU (or L4 / A100)**. Runs end-to-end in ~3–4 minutes!
+### Experiments Executed
+1. **Exp 1 — Exact 4-Tier Physical TTFT Breakdown (`6K` & `10K` tok)**: Cold GPU Prefill vs Hot GPU Prefix Hit vs Official vLLM `OffloadingConnector` Reactive CPU Reload vs Kestrel Predictive GPU Pre-Warm.
+2. **Exp 2 — Multi-Tenant Stress Test (`6×6K` Tool-Calling Agents + Ephemeral 1-Shot Churn Wave)**: Head-to-head across **Stack A** (Official vLLM GPU-Only), **Stack B** (Official vLLM Native `OffloadingConnector` LRU), **Stack C1** (Official vLLM + Out-of-Tree `KestrelToolAwarePolicy` + Proxy Prefetch, no `max_offload_tokens=0` gating), and **Stack C2** (Full Kestrel + Ephemeral Offload Gating).
+3. **Exp 3 — Real Unmodified External `openai.AsyncOpenAI` Multi-Turn Coding Agent E2E**: Zero custom client headers, real `Qwen2.5-7B` `tool_calls`, sandboxed execution, and streamed final answer through `KestrelVLLMProxy` → official `vllm serve`.
+
+> **Colab Setup**: Choose **Runtime → Change runtime type → L4 GPU** (recommended, ~9 min total).
 """
         )
     )
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 1: Inspect Colab GPU & install Kestrel + HuggingFace + Triton dependencies
+            """# Cell 1: Inspect Colab GPU & install official vLLM + Kestrel
 import importlib
 import os
 import subprocess
@@ -49,143 +52,64 @@ import sys
 
 import torch
 
-assert torch.cuda.is_available(), "No CUDA GPU detected! Switch Colab runtime to T4 / L4 / A100."
+assert torch.cuda.is_available(), "No CUDA GPU detected! Switch Colab runtime to L4 / A100 / T4."
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-print(f"Detected GPU: {gpu_name} ({vram_gb:.2f} GB VRAM) | PyTorch {torch.__version__} | CUDA {torch.version.cuda}")
+print(f"Detected GPU: {gpu_name} ({vram_gb:.2f} GiB VRAM) | PyTorch {torch.__version__} | CUDA {torch.version.cuda}")
 
 REPO_DIR = "/content/kestrel-serve"
 REPO_URL = os.environ.get("KESTREL_REPO_URL", "https://github.com/6Riemann9/kestrel-serve.git")
 
 if not os.path.exists("pyproject.toml"):
     if not os.path.exists(REPO_DIR):
-        print(f"Cloning {REPO_URL} -> {REPO_DIR} ...")
         subprocess.run(["git", "clone", "--depth", "1", REPO_URL, REPO_DIR], check=True)
     else:
         subprocess.run(["git", "-C", REPO_DIR, "pull", "--ff-only"], check=False)
     os.chdir(REPO_DIR)
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "fastapi", "uvicorn", "jsonschema", "transformers", "accelerate"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm", "openai", "httpx", "matplotlib"])
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
-# Ensure active Colab IPython kernel immediately sees editable src/ without kernel restart
 for p in (os.path.abspath("src"), os.path.abspath(".")):
     if p not in sys.path:
         sys.path.insert(0, p)
 importlib.invalidate_caches()
 
-import triton
+import vllm
+from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
-import kestrel
-
-print(f"Kestrel {kestrel.__file__} ready in {os.getcwd()} | Triton {triton.__version__}")
+cls = CachePolicyFactory.get_cache_policy_cls(
+    "KestrelToolAwarePolicy", "kestrel.vllm_plugin.cache_policy"
+)
+print(f"Official vLLM {vllm.__version__} ready | Out-of-tree plugin verified: {cls.__name__}")
 """
         )
     )
 
     cells.append(
-        nbf.v4.new_markdown_cell(
-            "## Run Full GPU Benchmark Suite (Experiments A, B1, B2, C, D)\n"
-            "Executes `benchmarks.run_gpu_benchmark.run_all_gpu_benchmarks` directly on this Colab GPU and saves:\n"
-            "- `results/gpu/gpu_benchmark_results.json`\n"
-            "- `results/gpu/kestrel_cuda_dual_stream_trace.json` (openable in `https://ui.perfetto.dev`)\n"
-            "- `results/gpu/cuda_dual_stream_timeline.png`\n"
-            "- `results/gpu/gpu_benchmark_summary.png`\n"
-            "- `results/gpu/gpu_calibrated_profile.json`"
-        )
-    )
-
-    cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 2: Execute Experiments A-D on real Qwen2.5 + SDPA Full Prefill + Split-KV Triton + Async Concurrency
+            """# Cell 2: Run full 4-stack official vLLM benchmark + 4-tier TTFT probe + real OpenAI SDK Agent E2E
 from pathlib import Path
 
-from benchmarks.run_gpu_benchmark import run_all_gpu_benchmarks
+from benchmarks.run_vllm_benchmark import run_all_vllm_benchmarks
 
-out_dir = Path("results/gpu")
-gpu_results = run_all_gpu_benchmarks(out_dir=out_dir)
+results = run_all_vllm_benchmarks(out_dir=Path("results/vllm_gpu"), cpu_offload_gib=2.5)
 """
         )
     )
 
     cells.append(
-        nbf.v4.new_markdown_cell(
-            "## Inspect Real GPU Dual-Stream Timeline & Benchmark Figures"
-        )
-    )
-
-    cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 3: Display verified torch.profiler Dual-Stream Overlap Timeline & 3-Panel GPU Summary
+            """# Cell 3: Display verified 4-panel industrial benchmark summary
+import json
 from IPython.display import Image, display
 
-print("=== Real torch.profiler Sustained 3-Stream CUDA Overlap ===")
-display(Image(filename="results/gpu/cuda_dual_stream_timeline.png"))
-
-print("\\n=== Real GPU 4-Panel Summary: CUDA Graph Decode, Resume TTFT vs Native SDPA, 12x Async Concurrency & Jump-Forward ===")
-display(Image(filename="results/gpu/gpu_benchmark_summary.png"))
+display(Image(filename="results/vllm_gpu/vllm_industrial_summary.png"))
+print(json.dumps(results["exp_2_highlights"], indent=2))
+print("\\nReal OpenAI SDK Agent E2E:", json.dumps(results["exp_3_real_openai_agent_e2e"], indent=2))
 """
         )
     )
 
-    cells.append(
-        nbf.v4.new_code_cell(
-            """# Cell 4: Print compact JSON summary for README / verification
-import json
-
-print(json.dumps(gpu_results, indent=2))
-"""
-        )
-    )
-
-    cells.append(
-        nbf.v4.new_code_cell(
-            """# Cell 5: Optional — verify real Qwen2.5 live FastAPI `/v1/chat/completions` & `/v1/agent/run`
-from fastapi.testclient import TestClient
-
-from kestrel.engine.live_runtime import LiveHFPagedRuntime
-from kestrel.server.app import create_app
-
-rt = LiveHFPagedRuntime.from_pretrained(
-    gpu_results["model_id"],
-    num_hbm_blocks=256,
-    num_host_blocks=1024,
-    device="cuda",
-    dtype="float16",
-    simulated_io_scale=0.1,
-)
-app = create_app(backend="hf", hf_runtime=rt)
-client = TestClient(app)
-
-print("Health:", client.get("/healthz").json())
-chat_resp = client.post(
-    "/v1/chat/completions",
-    json={
-        "model": gpu_results["model_id"],
-        "messages": [{"role": "user", "content": "Select sql_query with limit 5"}],
-        "json_schema": {
-            "type": "object",
-            "properties": {
-                "tool": {"type": "string", "enum": ["sql_query", "doc_search"]},
-                "limit": {"type": "integer"},
-            },
-            "required": ["tool", "limit"],
-        },
-        "max_tokens": 48,
-    },
-).json()
-print("Constrained Chat Response:", chat_resp["choices"][0]["message"]["content"], "| kestrel:", chat_resp["kestrel"])
-
-agent_resp = client.post(
-    "/v1/agent/run",
-    json={"prompt": "Check T4 vs L4 PCIe bandwidth using sql_query", "mode": "bon_pruned", "num_branches": 2},
-).json()
-print("Live Real-Model Agent Answer:", agent_resp["final_answer"])
-print("Steps:", len(agent_resp["steps"]), "| Pruned:", agent_resp["pruned_branches"], "| Jump-Forward tokens:", agent_resp["total_jump_forward_steps_saved"])
-"""
-        )
-    )
-
-    # Validate syntax of every single code cell before saving!
     for idx, cell in enumerate(cells):
         if cell.cell_type == "code":
             ast.parse(cell.source, filename=f"colab_cell_{idx}")

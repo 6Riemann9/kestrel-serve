@@ -793,6 +793,7 @@ def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None
     ax1.bar(x + 0.5 * w, [r["kestrel_prefetched_ttft_ms"] for r in t_rows], w, color="#10b981", label="Kestrel Predictive Pre-Warm")
     ax1.bar(x + 1.5 * w, [r["hot_gpu_hit_ttft_ms"] for r in t_rows], w, color="#38bdf8", label="Hot GPU Prefix Hit (Floor)")
     ax1.set_yscale("log")
+    ax1.set_ylim(60, 14000)
     ax1.set_xticks(x)
     ax1.set_xticklabels([f"{r['actual_prompt_tokens']:,} tok" for r in t_rows], fontsize=9.5)
     ax1.set_ylabel("Client Streaming TTFT (ms, log scale)")
@@ -802,7 +803,7 @@ def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None
         fontsize=10.3,
     )
     ax1.grid(axis="y", alpha=0.6)
-    ax1.legend(fontsize=7.8, facecolor="#0d1117", edgecolor="#30363d", loc="upper left")
+    ax1.legend(fontsize=7.6, facecolor="#0d1117", edgecolor="#30363d", loc="upper left", ncol=2)
     for idx, r in enumerate(t_rows):
         for off, val, col in [
             (-1.5 * w, r["cold_prefill_ttft_ms"], "#fda4af"),

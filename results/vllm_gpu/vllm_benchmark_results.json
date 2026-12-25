@@ -1,0 +1,245 @@
+{
+  "gpu_name": "NVIDIA L4",
+  "vram_gb": 22.03,
+  "vllm_version": "0.35.0",
+  "torch_version": "2.14.0+cu130",
+  "cuda_version": "13.0",
+  "model_id": "Qwen/Qwen2.5-7B-Instruct",
+  "quantization": null,
+  "dtype": "bfloat16",
+  "natural_gpu_kv_gib": 4.85,
+  "natural_gpu_kv_tokens": 79872,
+  "cpu_offload_gib": 2.5,
+  "exp_1_four_tier_ttft": [
+    {
+      "target_ctx_len": 6144,
+      "actual_prompt_tokens": 6165,
+      "cold_prefill_ttft_ms": 1762.4,
+      "hot_gpu_hit_ttft_ms": 92.7,
+      "reactive_cpu_reload_ttft_ms": 125.8,
+      "reactive_cpu_dma_ms": 30.51,
+      "reactive_cpu_load_mb": 336.0,
+      "prewarm_bg_ms": 125.7,
+      "prewarm_cpu_load_mb": 336.0,
+      "kestrel_prefetched_ttft_ms": 93.6,
+      "speedup_prefetch_vs_cold": 18.8,
+      "speedup_prefetch_vs_reactive": 1.34
+    },
+    {
+      "target_ctx_len": 10240,
+      "actual_prompt_tokens": 10261,
+      "cold_prefill_ttft_ms": 3058.4,
+      "hot_gpu_hit_ttft_ms": 103.6,
+      "reactive_cpu_reload_ttft_ms": 157.9,
+      "reactive_cpu_dma_ms": 50.72,
+      "reactive_cpu_load_mb": 560.0,
+      "prewarm_bg_ms": 157.5,
+      "prewarm_cpu_load_mb": 560.0,
+      "kestrel_prefetched_ttft_ms": 102.3,
+      "speedup_prefetch_vs_cold": 29.9,
+      "speedup_prefetch_vs_reactive": 1.54
+    }
+  ],
+  "exp_2_multi_tenant_stacks": [
+    {
+      "label": "StackA-vLLM-GPU",
+      "num_agents": 6,
+      "num_ephemeral_requests": 14,
+      "turn1_mean_ms": 6326.3,
+      "mean_tool_pause_s": 39.6,
+      "churn_wall_s": 29.8,
+      "total_wall_s": 58.5,
+      "resume_ttft_mean_ms": 1790.1,
+      "resume_ttft_p50_ms": 1787.9,
+      "resume_ttft_p95_ms": 1805.1,
+      "resume_ttfts_ms": [
+        1773.5,
+        1801.2,
+        1783.5,
+        1787.8,
+        1787.9,
+        1806.4
+      ],
+      "vllm_metrics": {
+        "gpu_prefix_hit_rate_pct": 0.7,
+        "ext_cpu_hit_rate_pct": 0.0,
+        "gpu_prefix_hits_tokens": 1280,
+        "ext_cpu_hits_tokens": 0,
+        "offload_store_mb": 0.0,
+        "offload_load_mb": 0.0,
+        "offload_store_ms": 0.0,
+        "offload_load_ms": 0.0
+      }
+    },
+    {
+      "label": "StackB-vLLM-NativeLRU",
+      "num_agents": 6,
+      "num_ephemeral_requests": 14,
+      "turn1_mean_ms": 6434.8,
+      "mean_tool_pause_s": 41.2,
+      "churn_wall_s": 31.1,
+      "total_wall_s": 60.4,
+      "resume_ttft_mean_ms": 1881.3,
+      "resume_ttft_p50_ms": 1871.5,
+      "resume_ttft_p95_ms": 1920.8,
+      "resume_ttfts_ms": [
+        1851.1,
+        1928.7,
+        1873.6,
+        1868.1,
+        1869.4,
+        1896.9
+      ],
+      "vllm_metrics": {
+        "gpu_prefix_hit_rate_pct": 0.7,
+        "ext_cpu_hit_rate_pct": 0.0,
+        "gpu_prefix_hits_tokens": 1280,
+        "ext_cpu_hits_tokens": 0,
+        "offload_store_mb": 9884.0,
+        "offload_load_mb": 0.0,
+        "offload_store_ms": 797.02,
+        "offload_load_ms": 0.0
+      }
+    },
+    {
+      "label": "StackC1-Kestrel-Policy+PF",
+      "num_agents": 6,
+      "num_ephemeral_requests": 14,
+      "turn1_mean_ms": 6503.3,
+      "mean_tool_pause_s": 37.7,
+      "churn_wall_s": 31.7,
+      "total_wall_s": 51.1,
+      "resume_ttft_mean_ms": 142.3,
+      "resume_ttft_p50_ms": 132.9,
+      "resume_ttft_p95_ms": 177.8,
+      "resume_ttfts_ms": [
+        100.3,
+        132.4,
+        132.2,
+        177.5,
+        177.9,
+        133.3
+      ],
+      "vllm_metrics": {
+        "gpu_prefix_hit_rate_pct": 12.6,
+        "ext_cpu_hit_rate_pct": 19.9,
+        "gpu_prefix_hits_tokens": 26112,
+        "ext_cpu_hits_tokens": 36224,
+        "offload_store_mb": 7903.0,
+        "offload_load_mb": 1981.0,
+        "offload_store_ms": 636.37,
+        "offload_load_ms": 172.79
+      },
+      "proxy_stats": {
+        "vllm_base_url": "http://127.0.0.1:8000",
+        "enable_predictive_prefetch": true,
+        "gate_ephemeral_offload": false,
+        "total_requests": 27,
+        "agent_requests": 12,
+        "ephemeral_requests": 15,
+        "ephemeral_offloads_gated": 0,
+        "active_sessions": 0,
+        "waiting_tool_sessions": 0,
+        "tool_pauses_detected": 6,
+        "prefetches_scheduled": 6,
+        "prefetches_fired": 4,
+        "prefetches_completed": 4,
+        "prefetches_failed": 0,
+        "prefetches_cancelled_early": 2,
+        "resumes_after_prefetch_ready": 4,
+        "sessions_released": 6,
+        "tool_latency_profiles": {
+          "pytest_sandbox": {
+            "samples": 6,
+            "mean_ms": 34521.63,
+            "std_ms": 1947.8,
+            "p25_ms": 37184.14,
+            "p50_ms": 39893.39,
+            "p90_ms": 41505.0
+          }
+        }
+      }
+    },
+    {
+      "label": "StackC2-Kestrel-Full",
+      "num_agents": 6,
+      "num_ephemeral_requests": 14,
+      "turn1_mean_ms": 6596.3,
+      "mean_tool_pause_s": 37.0,
+      "churn_wall_s": 31.0,
+      "total_wall_s": 50.8,
+      "resume_ttft_mean_ms": 154.2,
+      "resume_ttft_p50_ms": 155.1,
+      "resume_ttft_p95_ms": 201.0,
+      "resume_ttfts_ms": [
+        96.3,
+        132.3,
+        132.7,
+        177.4,
+        177.6,
+        208.8
+      ],
+      "vllm_metrics": {
+        "gpu_prefix_hit_rate_pct": 9.7,
+        "ext_cpu_hit_rate_pct": 22.5,
+        "gpu_prefix_hits_tokens": 20160,
+        "ext_cpu_hits_tokens": 42240,
+        "offload_store_mb": 2016.0,
+        "offload_load_mb": 2310.0,
+        "offload_store_ms": 163.06,
+        "offload_load_ms": 203.89
+      },
+      "proxy_stats": {
+        "vllm_base_url": "http://127.0.0.1:8000",
+        "enable_predictive_prefetch": true,
+        "gate_ephemeral_offload": true,
+        "total_requests": 27,
+        "agent_requests": 12,
+        "ephemeral_requests": 15,
+        "ephemeral_offloads_gated": 15,
+        "active_sessions": 0,
+        "waiting_tool_sessions": 0,
+        "tool_pauses_detected": 6,
+        "prefetches_scheduled": 6,
+        "prefetches_fired": 4,
+        "prefetches_completed": 3,
+        "prefetches_failed": 0,
+        "prefetches_cancelled_early": 2,
+        "resumes_after_prefetch_ready": 3,
+        "sessions_released": 6,
+        "tool_latency_profiles": {
+          "pytest_sandbox": {
+            "samples": 6,
+            "mean_ms": 34100.55,
+            "std_ms": 2081.4,
+            "p25_ms": 36730.18,
+            "p50_ms": 38830.37,
+            "p90_ms": 41505.0
+          }
+        }
+      }
+    }
+  ],
+  "exp_2_highlights": {
+    "c1_p95_speedup_vs_vllm_gpu_only": 10.15,
+    "c1_p95_speedup_vs_vllm_native_lru": 10.8,
+    "c2_p95_speedup_vs_vllm_gpu_only": 8.98,
+    "c2_p95_speedup_vs_vllm_native_lru": 9.56,
+    "c2_d2h_write_reduction_pct_vs_native_lru": 79.6
+  },
+  "exp_3_real_openai_agent_e2e": {
+    "client_sdk": "openai.AsyncOpenAI (unmodified, zero custom headers)",
+    "tools_executed": [
+      {
+        "tool": "python_math",
+        "args": {
+          "expression": "12 * 8192 * 56 / 1024"
+        },
+        "output": "result=5376.0",
+        "ok": true
+      }
+    ],
+    "final_answer": "The 12 concurrent 8192-token agents require 5376.0 MiB of KV cache.",
+    "wall_ms": 3748.9
+  }
+}

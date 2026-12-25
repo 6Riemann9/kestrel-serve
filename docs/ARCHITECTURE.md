@@ -1,112 +1,85 @@
-# Kestrel Architecture Deep Dive
+# Kestrel Architecture
 
-> **Kestrel** splits cleanly into two layers sharing one single-source-of-truth KV lease cost formulation (`evaluate_lease_costs`) and incremental `O(|delta|)` `PrefixAffinityRouter`: (1) a **Core GPU Runtime** executing real HuggingFace `Qwen2.5` weights directly on a physical Paged KV HBM pool with fused SDPA full prefill, 2-stage Split-KV Triton FlashDecoding, bucketed static `torch.cuda.CUDAGraph` decode, physical Radix prefix caching, CoW fork, continuous batching (`decode_batch`), multi-replica `LiveHFClusterRuntime`, and 3-stream async Pinned-Host DMA (`--backend hf --cuda-graphs`), and (2) a **Discrete-Event Cluster & Scheduling Simulator** (`--backend sim`).
+> **Kestrel** is designed around **real industrial LLM serving on official unmodified vLLM V1 (`>= 0.35.0`)**: an out-of-tree `CachePolicy` plugin (`KestrelToolAwarePolicy`) plus a transparent OpenAI-compatible Tool-RTT proxy (`kestrel proxy`) that eliminates multi-tenant CPU offload thrashing and hides reactive CPU→GPU reload latency for Tool-Calling Agents without forking vLLM or modifying client code.
 
 ---
 
-## 1. Two-Layer System Topology
+## 1. Production Architecture: Kestrel for Official vLLM V1
 
 ```mermaid
 flowchart TB
-    Client["OpenAI API / Agent Client"] --> GW["FastAPI Gateway & True SSE Streamer\n(execution_mode: hf_paged_runtime | simulator)"]
+    Client["Unmodified OpenAI SDK / LangGraph / MCP Agent\n(Standard /v1/chat/completions · tools · tool_calls · SSE)"] --> Proxy["Kestrel Transparent Proxy\n(src/kestrel/proxy/server.py)"]
+    OneShot["Background 1-Shot / Batch Traffic"] --> Proxy
 
-    GW -- "--backend hf" --> Live["Layer 1: LiveHFPagedRuntime (Real GPU)"]
-    GW -- "--backend sim" --> Router["Layer 2: PrefixAffinityRouter\n(Incremental O(|delta|) Prefix Directory)"]
-
-    subgraph Live["Core GPU Runtime"]
-        BatchLoop["Continuous Batching Loop\n(Decode-Headroom Admission · Resume Priority\nNon-Blocking Event.query Poll · decode_batch)"]
-        Qwen["KestrelPagedQwenEngine\n(Zero-Copy Qwen2ForCausalLM · Physical Radix Cache · CoW Fork)"]
-        Attn["Hybrid Attention Engine\n(Fused SDPA Cold Prefill + 2-Stage Split-KV Triton PagedAttn)"]
-        DMA["CUDAPagedKVOffloader\n(6D Block-First Pool · Coalesced Run DMA\nPer-Seq last_compute_event · d2h/h2d Streams)"]
-        FSM["ConstrainedDecoder\n(GPU Index-Select Mask · Jump-Forward · Optional xgrammar)"]
-        LeaseShared["evaluate_lease_costs()\n(Shared 3-Way Cost Model)"]
-        BatchLoop --> Qwen
-        BatchLoop <--> LeaseShared
-        Qwen <--> Attn
-        Qwen <--> DMA
-        Qwen <--> FSM
+    subgraph Proxy["Kestrel Tool-RTT Control Plane"]
+        direction LR
+        Session["Session & Protocol Sniffer\n(X-Kestrel-Session-Id or blake2b(sys+user0)\nParses JSON & streaming SSE tool_calls)"]
+        RTT["ToolLatencyEstimator\n(Online per-tool p25/p50/p90 + EWMA)"]
+        LeaseTag["kv_transfer_params Injector\n(kestrel_tier · kestrel_lease_ttl_s\nkestrel_release_sessions · max_offload_tokens)"]
+        Prewarm["Predictive GPU Pre-Warmer\n(delay = p50 - lead_ms · priority=10\nmax_tokens=1 · Early-Return Cancel)"]
+        Session --> RTT --> Prewarm
+        Session --> LeaseTag
     end
 
-    Router --> W0["KestrelWorkerEngine 0"]
-    Router --> W1["KestrelWorkerEngine 1"]
-    Router --> W2["KestrelWorkerEngine 2"]
+    Proxy -- "Standard OpenAI HTTP + kv_transfer_params" --> VLLM["Official Unmodified vLLM V1 (>= 0.35.0)\n(vllm serve --kv-transfer-config ...)"]
 
-    subgraph SimWorker["Single Simulator Worker Engine"]
-        Sched["CriticalPathDAGScheduler\n(CP Slack + Barrier Straggler + KV Locality)"]
-        Batch["ChunkedPrefill + ContinuousBatch Loop"]
-        Pool["PagedRadixKVPool\n(O(1) Bucketed LRU + CoW Fork + Prefix Deltas)"]
-        Lease["KVLeaseManager -> evaluate_lease_costs()"]
-        Pruner["SpeculativeBranchPruner\n(Explicit Verifier Forward Cost + KV Reclaim)"]
-        Sched --> Batch
-        Batch <--> Pool
-        Pool <--> Lease
-        Pruner --> Pool
+    subgraph VLLM["vLLM V1 EngineCore"]
+        direction LR
+        GPU["GPU HBM Paged KV Cache\n(Full Natural VRAM)"] <--> Conn["OffloadingConnector\n(CPUOffloadingSpec · Async CUDA DMA\nSharedOffloadRegion)"]
+        Conn <--> Policy["Out-of-Tree Plugin:\nKestrelToolAwarePolicy\n(cache_policy_module_path)"]
     end
-
-    W0 -.-> SimWorker
-    Live --> Tools["Sandboxed Async Tools (AST Math · Read-Only SQLite · Doc Search)"]
-    SimWorker --> Obs["Perfetto/Chrome Trace + Prometheus /metrics + Live Dashboard"]
 ```
 
 ---
 
-## 2. Core GPU Runtime (`paged_attention.py`, `paged_qwen.py`, `live_runtime.py`)
+## 2. Out-of-Tree vLLM V1 `CachePolicy` Plugin (`src/kestrel/vllm_plugin/cache_policy.py`)
 
-### 2.1 Hybrid Attention: Fused SDPA Full Prefill + 2-Stage Split-KV Triton + Bucketed CUDA Graphs
+Official `vLLM 0.35.0` loads external CPU KV eviction policies without modifying vLLM via `CachePolicyFactory.get_cache_policy_cls(eviction_policy, cache_policy_module_path)`.
 
-Running a naive single-stage `16×16` tiled Triton kernel for cold 4K full prefill leaves significant Tensor Core throughput on the table (`~1,704 tok/s` vs `~5,063 tok/s` native SDPA on Tesla T4), and launching ~280 eager Python/CUDA kernels per decode step across 28 Qwen2.5 layers stalls the GPU behind CPU dispatch (`~35.5 ms/step` eager vs `~10 ms` 320 GB/s HBM roofline). Kestrel mirrors modern serving engines (vLLM / FlashInfer) by routing each regime to the optimal execution path while keeping KV exclusively in the single physical `hbm_pool`:
+### 2.1 Why vLLM's Built-In `LRUCachePolicy` Thrashes Under Multi-Tenant Agent Traffic
 
-1. **Cold Full Prefill (`past_len == 0`)**: Writes K/V into `hbm_pool` via `_store_kv_paged_kernel`, then immediately invokes fused `F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)` on the contiguous `(q, k, v)` tensors — reaching **`5,708 tok/s`** on Tesla T4 (`11.3%` faster than HF's `5,063 tok/s` due to zero DynamicCache concatenation overhead).
-2. **Bucketed Static `torch.cuda.CUDAGraph` Paged Decode (`q_len == 1`)**: Precomputes a static device RoPE `(cos, sin)` cache and captures static-shape Split-KV decode buckets (`batch_sizes = [1, 2, 4, 8, 12, 16]`, shared `graph_pool_handle()`, padding rows use `slot_mapping = -1` for zero KV side effects) backed by a **4-slot pinned host staging ring** (`_GraphHostStage` + per-slot `cuda.Event`) to prevent back-to-back async H2D overwrite races, plus automatic graph invalidation if `_ensure_rope_cache` ever reallocates. On Tesla T4, this drops 4K FP16 decode from `35.51 ms` (Eager) / `34.93 ms` (HF Native SDPA) to **`20.47 ms`** (`156.5 GB/s`, **`1.71×` faster than HF Native**, **`0.0` max abs diff vs Eager**) and accelerates `B=8` batched decode from `48.05 ms` to **`21.32 ms`** (`375.2 tok/s`, **`2.25×`**).
-3. **Incremental Resume / Jump-Forward (`past_len > 0`)**: Dispatches 2-stage **Split-KV FlashDecoding Triton kernels** (`_paged_attention_prefill_splitk_stage1` + `_paged_attention_decode_splitk_stage2`) partitioning long KV caches across `8–16` parallel CTA splits per head with exact log-sum-exp reduction.
+In vLLM 0.35.0's `OffloadingConnector`:
+- `OnComputeStoreHandler` writes newly computed KV chunks to CPU RAM indiscriminately.
+- While vLLM 0.35.0 implements internal `RetentionLeases` (`cpu.retain` / `cpu.release`), `ChatCompletionRequest` in the OpenAI HTTP entrypoint currently exposes `kv_transfer_params` rather than `kv_hints`.
+- Consequently, when ephemeral 1-shot traffic streams through a shared vLLM server with a bounded CPU offload pool, plain LRU places 1-shot chunks at the MRU head and evicts paused multi-turn Agents waiting on 1–30 s external tools — turning CPU offloading into pure PCIe D2H write overhead with `0%` reuse (verified in our L4 benchmark: `1,920.8 ms` P95 TTFT vs `1,805.1 ms` GPU-only, `9,884 MiB` wasted D2H writes).
 
-### 2.2 Physical HBM Radix Prefix Cache, CoW Fork, Live D2H Cancel & Multi-Replica `LiveHFClusterRuntime`
+### 2.2 `KestrelToolAwarePolicy` Design & Invariants
 
-`KestrelPagedQwenEngine` maintains a live physical prefix table (`_prefix_entries` keyed by chained 64-bit `blake2b` `compute_next_block_hash`) backed by an O(1) `_prefix_lru: OrderedDict[int, int]` for unreferenced (`ref_count == 0`) blocks, plus dirty add/remove sets drained in `O(|delta|)` via `drain_prefix_deltas()`:
-- **Zero-Recompute Prefix Hits**: Matching leading sealed full blocks increments `ref_count`, removes them from `_prefix_lru` before allocating miss blocks (preventing self-eviction), and prefills only the suffix (`191.6 ms → 61.5 ms` on Tesla T4 for a `1024`-tok shared system prompt, `3.12×`).
-- **Multi-Replica `LiveHFClusterRuntime`**: Connects `PrefixAffinityRouter` directly to multiple real `LiveHFPagedRuntime` workers by syncing each engine's `drain_prefix_deltas()` into `router.apply_worker_delta()` before routing, sending shared system prefixes to the warm HBM Radix replica without full-table snapshots.
-- **Zero-Copy CoW `fork_sequence()`**: Parallel DAG and Best-of-N branches share all sealed full prefix blocks via `ref_count += 1` while allocating private copies only for an unsealed partial tail block (at most 1 block).
-- **Shared-Prefix Protection on Tool Offload**: `offload_sequence_async(seq_id, keep_shared_prefix=True)` keeps leading blocks with `ref_count > 1` pinned in HBM and transfers only private suffix blocks via coalesced contiguous-run DMA (`12.20 GB/s` D2H, `11.46 GB/s` H2D on Tesla T4).
-- **Verified Early-Return Cancel Fast-Path**: If a tool finishes while D2H is still in flight on `d2h_stream`, `cancel_offload_and_resume()` retains intact HBM blocks (`0 ms` H2D stall) and defers host slot recycling via `_orphaned_d2h` until `cuda_event.query()` confirms DMA completion — verified on Tesla T4 (`4096` tok / `112 MB` in-flight D2H: `d2h_was_in_flight=True`, `bit_diff=0.0`, `0` leaked host slots after poll).
+`KestrelToolAwarePolicy` subclasses `vllm.v1.kv_offload.cpu.policies.base.CachePolicy` and inspects `req_context.kv_transfer_params` in `insert`, `on_store_miss`, `on_request_access`, and `on_request_finished`:
 
-### 2.3 Continuous Batching, Decode-Headroom Admission & Non-Blocking Reclamation
+| Eviction Class | Order | Membership | Behavior |
+|---:|---:|---|---|
+| **Class 0** | Evicted **1st** | `kestrel_tier == "ephemeral"` OR sessions freed by `kestrel_release_sessions` (`finish_reason == "stop"`) | Cached opportunistically when CPU RAM is free; immediately reclaimed first under capacity pressure. |
+| **Class 1** | Evicted **2nd** | Unclassified requests OR Agent sessions whose dynamic Tool-RTT lease has expired | Lazy O(log S) min-heap (`_expiry_heap`) automatically demotes expired leases so crashed clients never leak CPU RAM. |
+| **Class 2** | Evicted **Last** | Active Tool-Wait Agents (`kestrel_session_id` + `kestrel_lease_ttl_s > 0`) OR native vLLM `chunk.retained` | Protected across tool execution pauses; multi-session shared prefix tracking (`_key_sessions`) keeps shared prompts protected until the last active holder finishes or expires. |
 
-`LiveHFPagedRuntime` schedules all concurrent `/v1/chat/completions` (sync & true token-by-token SSE) and `/v1/agent/run` (`react`, `parallel_dag`, `bon_pruned`) requests in one asynchronous step loop:
-1. **Non-Blocking Offload Reclamation**: Every tick calls `engine.poll_background_transfers()` (`cuda_event.query()`) to return completed D2H HBM slots with zero CPU/GPU stall.
-2. **Decode-Headroom Admission Reservation & Resume Priority**: Before admitting a waiting prefill/resume, the scheduler computes `_estimate_needed_hbm_blocks(req)` + `_reserved_decode_headroom_blocks()` (the exact upper bound required by all active decodes to finish without OOMing across 16-token block boundaries). In-flight `continue_existing` resumes are prioritized ahead of cold prefills to prevent Banker's-algorithm deadlocks under tight KV budgets.
-3. **True Batched Decode (`decode_batch`) & Live SSE**: Active sequences execute together in a single `engine.decode_batch(batch_sids, batch_tids)` call (reaching `max_decode_batch_size = 10` in the 12-session T4 benchmark), pushing each decoded piece immediately to per-request `asyncio.Queue` streams.
-
-### 2.4 Sustained 3-Stream CUDA Overlap (`Compute || D2H || H2D`)
-
-- Eliminating per-layer `query_lens.max().item()` CPU-GPU sync bubbles and recording per-sequence `last_compute_event` allows `d2h_stream` to wait only on the offloaded sequence's producer kernels while `h2d_stream` prefetches full-duplex in parallel beneath unrelated Compute Stream kernels (`99.32%` sustained overlap across 4 rounds / 92 DMA ops / 18,880 GPU events on Tesla T4 with CUDA Graph `decode_batch(B=3)` active).
+**Strict `CPUOffloadingManager` Contract Invariants**:
+1. Only chunks with `ref_cnt == 0` live in `_buckets[0..2]` (maintained strictly via `mark_evictable` / `mark_non_evictable`).
+2. `evict(n, protected)` is **100% atomic**: if fewer than `n` non-protected evictable chunks exist across all 3 tiers, returns `None` with zero state mutation.
+3. Within each tier, `on_request_finished` touches keys in reverse prefix order (tail → head) so shallow/shared prefix blocks stay warmer than deep private suffix blocks.
 
 ---
 
-## 3. Single-Source-of-Truth Tool-RTT KV Lease Formulation (`lease_manager.py`)
+## 3. Transparent OpenAI Tool-RTT Proxy (`src/kestrel/proxy/server.py`)
 
-Both the GPU runtime (`LiveHFPagedRuntime`) and the cluster simulator (`KVLeaseManager`) call the exact same `evaluate_lease_costs()` function for a sequence holding $B$ private blocks (HBM pool share $s_{\text{hbm}} = B / C_{\text{hbm}}$, tokens $L = B \cdot P$) pausing for tool $\tau$ under HBM pressure $\rho \in [0, 1]$:
+Sits cleanly in front of `vllm serve` and exposes standard `/v1/chat/completions`, `/v1/models`, `/health`, and `/kestrel/stats`:
 
-$$J_{\text{pin}} = \lambda_{\text{hbm}}(\rho) \cdot s_{\text{hbm}} \cdot \frac{\mathbb{E}[T_\tau]}{1000}$$
-
-$$J_{\text{offload}} = c_{\text{ctrl}} + w_{\text{lat}} \cdot \mathbb{E}\big[\max(0, T_{\text{dma}}(L) - \max(0, T_\tau - t_{\text{trigger}}))\big] + w_{\text{pcie}} \cdot 2 T_{\text{dma}}(L) + \lambda_{\text{host}} \cdot s_{\text{host}} \cdot \frac{\mathbb{E}[T_\tau]}{1000}$$
-
-$$J_{\text{evict}} = (w_{\text{lat}} + w_{\text{compute}}) \cdot T_{\text{prefill}}(L, L_{\text{ctx}})$$
-
-- **Little's Law Calibration**: $\lambda_{\text{hbm}}(\rho)$ scales in `ms` per HBM-pool-share-second (`base = 110`, convex pressure gain `+420` above `hbm_high_watermark = 0.72`), reflecting the real serving capacity forfeited when locking HBM across long tool pauses, while $c_{\text{ctrl}} = 3.0\text{ ms}$ accounts for round-trip stream/event/slot-rebind overhead so fast tools (`~20–50 ms`) cleanly choose `PIN_HBM` and long tools (`> 300 ms`) choose `OFFLOAD_AND_PREFETCH`.
-- **Operating Regimes**: Under severe queueing saturation (15–20s queue wait), DMA savings are smaller than queueing jitter and gains come primarily from HBM freeing + DAG scheduling + Jump-Forward + Branch Pruning; under moderate load with large KV caches (32B-scale `~1 GB` KV, `~42 ms` DMA) or tight HBM concurrency, `Lease + Predictive Prefetch` directly cuts exposed reload stalls by `43–53%` and P95 resume latency by `24%` over passive `LRU_OFFLOAD`.
-
----
-
-## 4. GPU-Side Constrained Decoding & Jump-Forward (`decoding/`)
-
-1. **Fast Disk-Cached `HFTokenizerAdapter` (`tokenizer.py`)**: Bulk-decodes Byte-Level BPE / SentencePiece vocabularies once from `get_vocab()` and atomically persists the first-character index to `~/.cache/kestrel/tokenizer_index/`.
-2. **GPU Index-Select Logit Masking (`constrained_decoder.py`)**: `select_next_token_torch(logits_1d, state)` caches per-state `LongTensor` allowed token indices on GPU, gathers only valid logits via `index_select`, computes `argmax` on device, and transfers a **single 4-byte integer** to CPU (zero 152K-vocab D2H copies).
-3. **Singular-Chain Jump-Forward**: `CharDFA.get_singular_chain(state)` injects forced multi-token spans via batched `append_and_prefill`, yielding genuine de-inflated GPU wall-clock speedups of **`1.25×–1.46×`** on `Qwen2.5-1.5B-Instruct` even against `19.1 ms/step` CUDA Graph decode (`690 ms → 473 ms`, `100%` JSON Schema validity). Optional `backend="xgrammar"` is supported when `xgrammar` is installed.
+1. **Zero-Header Automatic Session Derivation**: Uses `X-Kestrel-Session-Id` if supplied, otherwise deterministically hashes the leading `(system, first_user)` messages via `blake2b` so standard `openai.AsyncOpenAI` multi-turn conversations map stably to one `session_id` across tool loops without any client modifications.
+2. **Dual-Path `tool_calls` Interception (JSON & Streaming SSE)**:
+   - Streaming responses yield every raw byte chunk immediately with zero buffering while incrementally assembling `delta.tool_calls` and `finish_reason`.
+   - When `finish_reason == "tool_calls"` (or non-empty `tool_calls`), starts the session's tool-wait timer; when the next turn arrives, observes true wall-clock RTT into `ToolLatencyEstimator` (`p25/p50/p90` + Bayesian cold-start shrinkage).
+   - When `finish_reason == "stop"`, queues `session_id` into `_pending_releases` and piggybacks `kestrel_release_sessions` onto the next upstream request to immediately demote dead KV chunks to Class 0.
+3. **Ephemeral Write-Amplification Gating**: Requests without `tools`, `role="tool"`, or an active session are tagged `kestrel_tier="ephemeral"` and (when `gate_ephemeral_offload=True`) assigned `kv_transfer_params["max_offload_tokens"] = 0` — verified on L4 to cut PCIe D2H write volume by **`79.6%`** (`9,884 MiB → 2,016 MiB`).
+4. **Predictive GPU KV Pre-Warming**: For long contexts (`>= min_prefetch_chars`) calling slow tools (`p50 >= min_prefetch_rtt_ms`), schedules an async background pre-warm at `delay = max(0, p50 - prefetch_lead_ms)` sending `max_tokens=1, priority=10, max_offload_tokens=0` (bounded by `max_concurrent_prefetches`). On L4 (`Qwen2.5-7B` BF16, `10,261` tok), this hides `100%` of the reactive `50.7 ms` CPU→GPU reload stall (`157.9 ms → 102.3 ms`, matching the `103.6 ms` hot GPU floor). If the tool returns early, the pending timer is immediately cancelled.
 
 ---
 
-## 5. Simulator Radix Pool, DAG Scheduler & Multi-Worker Router
+## 4. Reference Standalone Engine & Cluster Simulator
 
-- **O(1) Bucketed LRU Radix Pool (`radix_pool.py`)**: Four `OrderedDict` LRU buckets (leaf/internal HBM, shadow/host-only Host) + O(1) `_hbm_pinned_ids` + `drain_prefix_deltas()`.
-- **O(|delta|) Prefix-Affinity Router (`prefix_router.py`)**: Consumes incremental block add/remove deltas from workers and balances prefix locality against convex overload spill (`85.6%` hit rate at `1.86×` imbalance vs `87.0×` hotspot spike for prefix Consistent-Hash).
-- **Critical-Path DAG Scheduler (`scheduler.py`)**: Prioritizes join-barrier stragglers and high-KV-locality resumes with linear wait-age anti-starvation.
+The repository also retains our reference standalone implementations for low-level GPU kernel study and multi-worker scheduling experiments:
+
+- **Standalone Triton PagedAttention & CUDA Graph Qwen2 Engine** (`src/kestrel/engine/paged_attention.py`, `paged_qwen.py`, `live_runtime.py`, `src/kestrel/kv/cuda_offload.py`):
+  - Fused SDPA cold full prefill + 2-stage Split-KV FlashDecoding Triton kernels + bucketed `torch.cuda.CUDAGraph` decode with 4-slot pinned host staging ring and RoPE cache invalidation.
+  - Coalesced 3-stream async DMA (`Compute ∥ d2h_stream ∥ h2d_stream`, `99.32%` verified overlap across `18,880` GPU events on Tesla T4), physical HBM Radix prefix cache, zero-copy CoW `fork_sequence`, and live in-flight D2H early-return cancel (`bit_diff == 0.0`, `0` leaked slots).
+- **Single-Source KV Lease Cost Model & Discrete-Event Simulator** (`src/kestrel/kv/lease_manager.py`, `src/kestrel/engine/continuous_batch.py`, `src/kestrel/router/prefix_router.py`):
+  - 3-way cost model (`evaluate_lease_costs`) balancing HBM opportunity cost, PCIe DMA + expected uncovered reload stall, and prefill recomputation; O(1) bucketed LRU `PagedRadixKVPool`; `O(|delta|)` `PrefixAffinityRouter`; Critical-Path DAG scheduler; and GPU-side index-select Jump-Forward FSM decoder.

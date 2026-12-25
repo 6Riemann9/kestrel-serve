@@ -4,22 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kestrel-serve"
-version = "0.1.0"
-description = "Kestrel: Tool-RTT-Aware Tiered KV Offload & Triton PagedAttention Runtime for Multi-Turn Agents"
+version = "0.3.0"
+description = "Kestrel: Tool-RTT-Aware Out-of-Tree KV Offload Policy & Transparent OpenAI Proxy for vLLM V1"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 authors = [{ name = "6Riemann9" }]
 keywords = [
+    "vllm",
+    "vllm-plugin",
+    "kv-cache-offloading",
     "llm-inference",
     "ai-infra",
     "agent-runtime",
-    "kv-cache",
-    "radix-attention",
-    "paged-attention",
-    "constrained-decoding",
-    "continuous-batching",
-    "speculative-pruning",
+    "tool-calling",
+    "openai-proxy",
 ]
 dependencies = [
     "fastapi>=0.115.0",
