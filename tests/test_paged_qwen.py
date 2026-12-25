@@ -21,7 +21,7 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
-from kestrel.engine.paged_qwen import KestrelOOMError, KestrelPagedQwenEngine
+from kestrel.engine.paged_qwen import KestrelOOMError, KestrelPagedQwenEngine, resolve_torch_dtype
 
 
 def _build_small_qwen2(vocab_size: int = 256, seed: int = 42) -> Qwen2ForCausalLM:
@@ -104,10 +104,10 @@ def test_paged_qwen_zero_copy_offload_relocation_is_bit_exact() -> None:
     prompt = [2 + ((i * 7) % 250) for i in range(27)]  # 4 blocks (3 full + 3-tok tail)
     tool_obs = [11, 22, 33, 44, 55, 66, 77, 88, 99]
 
-    # Reference path: keep pinned in HBM
+    # Reference path: keep pinned in HBM (do not leave prefix cache behind for the offload test)
     engine.prefill_sequence("ref", prompt)
     ref_logits = engine.append_and_prefill("ref", tool_obs).clone()
-    engine.release_sequence("ref")
+    engine.release_sequence("ref", keep_prefix_cache=False)
     assert engine.free_hbm_blocks == 16
 
     # Offload path: prefill -> async D2H -> free HBM -> overwrite old HBM slots -> relocate -> resume
@@ -184,7 +184,8 @@ def test_concurrent_agent_sessions_pin_all_ooms_while_kestrel_offload_succeeds()
             assert float((hf_ref - logits).abs().max().item()) < 1e-4
             engine_kestrel.release_sequence(sid)
 
-    assert engine_kestrel.free_hbm_blocks == 12
+    assert engine_kestrel.active_hbm_blocks == 0
+    assert engine_kestrel.allocatable_hbm_blocks == 12
     assert engine_kestrel.free_host_blocks == 48
     engine_kestrel.verify_slot_invariants()
 
@@ -246,3 +247,121 @@ def test_paged_qwen_batched_decode_and_jump_forward_constrained_generation() -> 
     assert jf.jump_forward_events >= 2
     assert jf.model_forward_calls < std.model_forward_calls
     engine.verify_slot_invariants()
+
+
+@torch.no_grad()
+def test_paged_qwen_physical_radix_prefix_cache_zero_recompute_and_lru_eviction() -> None:
+    """Verify real cross-request physical HBM Radix prefix hits, numerical match, and O(1) LRU eviction."""
+    hf_model = _build_small_qwen2(vocab_size=256, seed=77)
+    engine = KestrelPagedQwenEngine(
+        hf_model,
+        num_hbm_blocks=8,
+        num_host_blocks=8,
+        block_size=8,
+        device="cpu",
+        dtype=torch.float32,
+        enable_prefix_cache=True,
+    )
+
+    shared_sys = [10 + (i % 40) for i in range(24)]  # 3 full blocks
+    req_a = shared_sys + [101, 102, 103, 104, 105]  # 4 blocks total
+    req_b = shared_sys + [201, 202, 203, 204, 205]  # shares first 3 blocks!
+
+    logits_a = engine.prefill_sequence("req-a", req_a)[0]
+    assert engine.get_sequence("req-a").last_prefix_hit_blocks == 0  # type: ignore[union-attr]
+    # Second concurrent request must share the exact 3 physical HBM slots (uses only 1 new slot!)
+    logits_b = engine.prefill_sequence("req-b", req_b)[0]
+    st_a = engine.get_sequence("req-a")
+    st_b = engine.get_sequence("req-b")
+    assert st_a is not None and st_b is not None
+    assert st_b.last_prefix_hit_blocks == 3
+    assert st_a.hbm_block_table[:3] == st_b.hbm_block_table[:3]
+    assert st_a.hbm_block_table[3] != st_b.hbm_block_table[3]
+    assert engine.active_hbm_blocks == 5  # 3 shared + 1 priv A + 1 priv B (NOT 8!)
+
+    hf_ref_a = hf_model(input_ids=torch.tensor([req_a], dtype=torch.long), use_cache=False).logits[0, -1]
+    hf_ref_b = hf_model(input_ids=torch.tensor([req_b], dtype=torch.long), use_cache=False).logits[0, -1]
+    assert float((hf_ref_a - logits_a).abs().max().item()) < 1e-4
+    assert float((hf_ref_b - logits_b).abs().max().item()) < 1e-4
+
+    # Release both -> 3 shared prefix blocks move into _prefix_lru (evictable, zero-recompute on next hit)
+    engine.release_sequence("req-a")
+    engine.release_sequence("req-b")
+    assert engine.active_hbm_blocks == 0
+    assert engine.evictable_prefix_blocks == 3
+
+    # Request C with different prefix needs 6 blocks (> 5 free), automatically evicting LRU prefix blocks
+    req_c = [220 + (i % 20) for i in range(44)]  # 6 blocks
+    logits_c = engine.prefill_sequence("req-c", req_c)[0]
+    hf_ref_c = hf_model(input_ids=torch.tensor([req_c], dtype=torch.long), use_cache=False).logits[0, -1]
+    assert float((hf_ref_c - logits_c).abs().max().item()) < 1e-4
+    assert engine.prefix_cache_evictions >= 1
+    engine.release_sequence("req-c")
+    engine.verify_slot_invariants()
+
+
+@torch.no_grad()
+def test_paged_qwen_cow_fork_shared_prefix_offload_and_early_cancel() -> None:
+    """Verify zero-copy CoW fork, shared-prefix protection during offload, and early-return cancel."""
+    hf_model = _build_small_qwen2(vocab_size=256, seed=88)
+    engine = KestrelPagedQwenEngine(
+        hf_model,
+        num_hbm_blocks=16,
+        num_host_blocks=16,
+        block_size=8,
+        device="cpu",
+        dtype=torch.float32,
+        enable_prefix_cache=True,
+    )
+
+    root_prompt = [5 + (i * 3 % 200) for i in range(20)]  # 2 full blocks + 4-tok partial tail
+    engine.prefill_sequence("root", root_prompt)
+    engine.fork_sequence("root", "branch-1")
+
+    st_root = engine.get_sequence("root")
+    st_b1 = engine.get_sequence("branch-1")
+    assert st_root is not None and st_b1 is not None
+    # Sealed full blocks shared zero-copy; partial tail isolated privately
+    assert st_root.hbm_block_table[:2] == st_b1.hbm_block_table[:2]
+    assert st_root.hbm_block_table[2] != st_b1.hbm_block_table[2]
+
+    # Diverge branch-1 and offload it: the 2 shared prefix blocks MUST stay pinned in HBM!
+    engine.append_and_prefill("branch-1", [30, 31, 32, 33, 34, 35, 36, 37])  # now 28 toks (4 blocks)
+    engine.offload_sequence_async("branch-1", keep_shared_prefix=True)
+    assert st_b1.pinned_prefix_blocks == 2
+    assert len(st_b1.host_block_table) == 2  # only the 2 private suffix blocks offloaded!
+
+    # Test early-return cancel fast-path (keeps HBM intact, 0 H2D reload)
+    assert engine.cancel_offload_and_resume("branch-1") is True
+    assert st_b1.tier == "hbm_active"
+
+    # Now complete a full offload -> free ONLY private blocks -> prefetch -> verify exact logits vs HF
+    engine.offload_sequence_async("branch-1", keep_shared_prefix=True)
+    freed = engine.finish_offload_and_free_hbm("branch-1", synchronize=True)
+    assert freed == 2
+    assert len(st_b1.hbm_block_table) == 2  # 2 shared prefix blocks stayed in HBM!
+
+    engine.prefetch_sequence_async("branch-1")
+    engine.wait_prefetch_on_compute_stream("branch-1")
+    out_logits = engine.append_and_prefill("branch-1", [91, 92, 93])[0]
+    full_b1 = root_prompt + [30, 31, 32, 33, 34, 35, 36, 37, 91, 92, 93]
+    hf_ref = hf_model(input_ids=torch.tensor([full_b1], dtype=torch.long), use_cache=False).logits[0, -1]
+    assert float((hf_ref - out_logits).abs().max().item()) < 1e-4
+
+    engine.release_sequence("root")
+    engine.release_sequence("branch-1")
+    engine.verify_slot_invariants()
+
+
+def test_resolve_torch_dtype_aliases_and_validation() -> None:
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda")
+    assert resolve_torch_dtype("float16", cuda) == torch.float16
+    assert resolve_torch_dtype("fp16", cpu) == torch.float16
+    assert resolve_torch_dtype("bfloat16", cuda) == torch.bfloat16
+    assert resolve_torch_dtype("bf16", cpu) == torch.bfloat16
+    assert resolve_torch_dtype("float32", cuda) == torch.float32
+    assert resolve_torch_dtype("auto", cuda) == torch.float16
+    assert resolve_torch_dtype("auto", cpu) == torch.float32
+    with pytest.raises(ValueError):
+        resolve_torch_dtype("int4_fake", cpu)

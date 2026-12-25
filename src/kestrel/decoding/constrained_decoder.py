@@ -103,6 +103,8 @@ class ConstrainedDecoder:
 
         # Memoized cache: dfa_state -> sorted numpy array of allowed token IDs
         self._mask_cache: dict[int, np.ndarray] = {}
+        # Memoized GPU/torch allowed-index cache: (dfa_state, device_str) -> LongTensor
+        self._torch_allowed_cache: dict[tuple[int, str], Any] = {}
         self.cache_hits = 0
         self.cache_misses = 0
 
@@ -128,6 +130,39 @@ class ConstrainedDecoder:
         arr = np.asarray(allowed, dtype=np.int64)
         self._mask_cache[state] = arr
         return arr
+
+    def allowed_token_ids_torch(self, state: int, device: Any, vocab_limit: int) -> Any:
+        """Return cached device-resident ``torch.LongTensor`` of valid token IDs (zero per-step D2H)."""
+        import torch
+
+        dev_key = (state, str(device), vocab_limit)
+        cached = self._torch_allowed_cache.get(dev_key)
+        if cached is not None:
+            self.cache_hits += 1
+            return cached
+        arr = self.allowed_token_ids(state)
+        if arr.size > 0:
+            arr = arr[arr < vocab_limit]
+        t = torch.as_tensor(arr, dtype=torch.long, device=device)
+        self._torch_allowed_cache[dev_key] = t
+        return t
+
+    def select_next_token_torch(self, logits_1d: Any, state: int) -> int | None:
+        """Select highest-logit valid token directly on GPU/device (single 4-byte sync, zero vocab D2H)."""
+        import torch
+
+        valid_ids = self.allowed_token_ids_torch(state, logits_1d.device, int(logits_1d.shape[-1]))
+        if int(valid_ids.numel()) == 0:
+            return None
+        cand_logits = logits_1d.index_select(0, valid_ids)
+        best_pos = torch.argmax(cand_logits)
+        selected = torch.where(
+            torch.isfinite(cand_logits[best_pos]),
+            valid_ids[best_pos],
+            valid_ids.new_full((), -1),
+        )
+        tid = int(selected.item())
+        return None if tid < 0 else tid
 
     def apply_logit_mask(self, logits: np.ndarray, state: int) -> np.ndarray:
         """Mask out all schema-invalid tokens by setting their logits to ``-inf``."""

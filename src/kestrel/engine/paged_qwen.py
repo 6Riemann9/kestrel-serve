@@ -4,28 +4,31 @@ Directly binds weights from any HuggingFace ``Qwen2ForCausalLM`` (e.g., ``Qwen/Q
 or ``Qwen/Qwen2.5-3B-Instruct``) with ZERO weight duplication and executes all attention layers
 directly against Kestrel's block-indexed physical KV pool (``CUDAPagedKVOffloader.hbm_pool``):
 
-- **Zero DynamicCache duplication**: KV states live exclusively in ``hbm_pool`` (Tier-1 GPU)
-  and ``host_pool`` (Tier-2 page-locked Host DRAM).
-- **Genuine HBM slot reclamation during tool pauses**: ``offload_sequence_async`` +
-  ``finish_offload_and_free_hbm`` returns physical HBM block slots back to ``_free_hbm_slots``
-  so other concurrent agent sessions reuse the exact same HBM memory without OOM.
-- **Relocation-transparent predictive H2D prefetch**: ``prefetch_sequence_async`` allocates
-  fresh HBM slots (potentially completely different from pre-offload slots), launches coalesced
-  non-blocking H2D DMA on ``h2d_stream``, updates ``block_table``, and synchronizes on the GPU
-  compute stream via ``wait_event`` with bit-exact continuation logits.
+- **Native-Speed Full Prefill + Split-KV FlashDecoding**: Cold full prefills store KV into
+  ``hbm_pool`` and dispatch fused ``F.scaled_dot_product_attention`` for full Tensor Core throughput;
+  incremental tool-resume, prefix-cached continuation, Jump-Forward, and decode use 2-stage
+  Split-KV Triton PagedAttention kernels.
+- **Physical HBM Radix Prefix Cache + CoW Fork**: Sealed full blocks are indexed by chained
+  ``blake2b`` prefix hashes with O(1) LRU eviction, zero-recompute cross-request prefix hits,
+  zero-copy ``fork_sequence()`` for Parallel DAG / Best-of-N branches, and automatic shared-prefix
+  protection during tool-pause offloading.
+- **Non-Blocking 3-Stream Offload & Predictive Prefetch**: Supports non-blocking ``cuda_event.query()``
+  slot reclamation (never stalling the serving loop), early-tool-return cancellation, and
+  relocation-transparent H2D prefetch with bit-exact continuation logits.
+- **GPU-Side Constrained Decoding**: ``generate_constrained`` masks logits directly on device
+  via ``ConstrainedDecoder.select_next_token_torch`` (single 4-byte int sync, zero full-vocab D2H).
 """
 
 from __future__ import annotations
 
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -34,14 +37,16 @@ from kestrel.decoding.tokenizer import TokenizerProtocol
 from kestrel.engine.paged_attention import (
     paged_attention_decode,
     paged_attention_prefill,
+    sdpa_full_prefill,
     store_kv_to_paged_cache,
     triton_paged_attention_available,
 )
+from kestrel.kv.block import compute_next_block_hash
 from kestrel.kv.cuda_offload import CUDAPagedKVOffloader
 
 
 class KestrelOOMError(RuntimeError):
-    """Raised when the physical HBM KV block pool has insufficient free blocks for admission."""
+    """Raised when the physical HBM KV block pool has insufficient free + evictable blocks."""
 
 
 def _prof_ctx(name: str):
@@ -63,10 +68,37 @@ def _apply_rotary_pos_emb(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply NeoX rotary embeddings to packed ``q [T, H_q, D]`` and ``k [T, H_kv, D]``."""
-    # cos, sin: [T, 1, D]
     q_embed = (q * cos) + (_rotate_half(q) * sin)
     k_embed = (k * cos) + (_rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+def resolve_torch_dtype(dtype: str | torch.dtype, device: torch.device) -> torch.dtype:
+    """Resolve user-provided dtype string cleanly (supporting both fp16 and float16 aliases)."""
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    key = str(dtype).strip().lower()
+    if key == "auto":
+        return torch.float16 if device.type == "cuda" else torch.float32
+    if key in ("fp16", "float16", "half"):
+        return torch.float16
+    if key in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if key in ("fp32", "float32", "float"):
+        return torch.float32
+    raise ValueError(
+        f"Unsupported dtype {dtype!r}; expected one of: auto, float16/fp16, bfloat16/bf16, float32/fp32"
+    )
+
+
+@dataclass
+class PhysPrefixEntry:
+    """One sealed full KV block cached in physical HBM for cross-request Radix prefix sharing."""
+
+    block_hash: int
+    hbm_slot: int
+    token_ids: tuple[int, ...]
+    ref_count: int = 0
 
 
 @dataclass
@@ -76,11 +108,16 @@ class PagedSequenceState:
     seq_id: str
     token_ids: list[int] = field(default_factory=list)
     hbm_block_table: list[int] = field(default_factory=list)
+    # Parallel to hbm_block_table: chained blake2b hash if bound to _prefix_entries, else None
+    prefix_hashes: list[int | None] = field(default_factory=list)
+    # Number of leading shared prefix blocks kept pinned in HBM while private suffix is offloaded
+    pinned_prefix_blocks: int = 0
     host_block_table: list[int] = field(default_factory=list)
     tier: str = "empty"  # empty | hbm_active | offloading | host_pinned | prefetching | evicted
     pending_d2h_tid: int | None = None
     pending_h2d_tid: int | None = None
     last_compute_event: Any | None = None
+    last_prefix_hit_blocks: int = 0
 
     @property
     def context_len(self) -> int:
@@ -102,6 +139,7 @@ class PagedGenerationResult:
     wall_ms: float
     step_reduction_pct: float
     used_triton: bool
+    prefix_hit_blocks: int = 0
 
 
 class KestrelPagedQwenEngine:
@@ -115,8 +153,9 @@ class KestrelPagedQwenEngine:
         num_host_blocks: int,
         block_size: int = 16,
         device: str | torch.device | None = None,
-        dtype: torch.dtype | None = None,
+        dtype: str | torch.dtype | None = None,
         use_triton: bool = True,
+        enable_prefix_cache: bool = True,
     ) -> None:
         self.hf_model = hf_model
         self.hf_model.eval()
@@ -124,7 +163,9 @@ class KestrelPagedQwenEngine:
 
         first_param = next(hf_model.parameters())
         self.device = torch.device(device) if device is not None else first_param.device
-        self.dtype = dtype if dtype is not None else first_param.dtype
+        self.dtype = (
+            resolve_torch_dtype(dtype, self.device) if dtype is not None else first_param.dtype
+        )
         if first_param.device != self.device or first_param.dtype != self.dtype:
             self.hf_model.to(device=self.device, dtype=self.dtype)
 
@@ -137,6 +178,7 @@ class KestrelPagedQwenEngine:
         self.block_size = int(block_size)
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.use_triton = bool(use_triton and triton_paged_attention_available(self.device))
+        self.enable_prefix_cache = bool(enable_prefix_cache)
 
         # Bind model submodules zero-copy
         self.embed_tokens = hf_model.model.embed_tokens
@@ -145,7 +187,7 @@ class KestrelPagedQwenEngine:
         self.rotary_emb = hf_model.model.rotary_emb
         self.lm_head = hf_model.lm_head
 
-        # Authoritative physical two-tier KV block pool (no second DynamicCache!)
+        # Authoritative physical two-tier KV block pool (zero duplicate DynamicCache)
         self.offloader = CUDAPagedKVOffloader(
             num_hbm_blocks=num_hbm_blocks,
             num_host_blocks=num_host_blocks,
@@ -162,6 +204,15 @@ class KestrelPagedQwenEngine:
         self._sequences: dict[str, PagedSequenceState] = {}
         self._next_transfer_id = 1
 
+        # Physical HBM Radix Prefix Cache (chained blake2b hash -> PhysPrefixEntry) + O(1) LRU
+        self._prefix_entries: dict[int, PhysPrefixEntry] = {}
+        self._prefix_lru: OrderedDict[int, int] = OrderedDict()  # ref_count==0 hashes -> hbm_slot
+        self.prefix_cache_hits_blocks = 0
+        self.prefix_cache_evictions = 0
+
+        # Orphaned in-flight D2H transfers whose sequences cancelled early and resumed in HBM
+        self._orphaned_d2h: list[tuple[int, list[int]]] = []
+
     @classmethod
     def from_pretrained(
         cls,
@@ -173,6 +224,7 @@ class KestrelPagedQwenEngine:
         device: str = "auto",
         dtype: str = "auto",
         use_triton: bool = True,
+        enable_prefix_cache: bool = True,
     ) -> tuple[KestrelPagedQwenEngine, Any]:
         """Load a real HuggingFace Qwen2/Qwen2.5 model + tokenizer into KestrelPagedQwenEngine."""
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -182,14 +234,7 @@ class KestrelPagedQwenEngine:
         else:
             resolved_dev = torch.device(device)
 
-        if dtype == "auto":
-            resolved_dtype = torch.float16 if resolved_dev.type == "cuda" else torch.float32
-        elif dtype == "fp16":
-            resolved_dtype = torch.float16
-        elif dtype == "bf16":
-            resolved_dtype = torch.bfloat16
-        else:
-            resolved_dtype = torch.float32
+        resolved_dtype = resolve_torch_dtype(dtype, resolved_dev)
 
         hf_tok = AutoTokenizer.from_pretrained(model_id)
         try:
@@ -205,19 +250,33 @@ class KestrelPagedQwenEngine:
             device=resolved_dev,
             dtype=resolved_dtype,
             use_triton=use_triton,
+            enable_prefix_cache=enable_prefix_cache,
         )
         return engine, hf_tok
 
     # ------------------------------------------------------------------
-    # Physical Block Slot Allocation & Pool Telemetry
+    # Physical Block Slot Allocation, Prefix Cache & Pool Telemetry
     # ------------------------------------------------------------------
     @property
     def free_hbm_blocks(self) -> int:
         return len(self._free_hbm_slots)
 
     @property
+    def evictable_prefix_blocks(self) -> int:
+        return len(self._prefix_lru)
+
+    @property
+    def allocatable_hbm_blocks(self) -> int:
+        return len(self._free_hbm_slots) + len(self._prefix_lru)
+
+    @property
     def used_hbm_blocks(self) -> int:
         return self.offloader.num_hbm_blocks - len(self._free_hbm_slots)
+
+    @property
+    def active_hbm_blocks(self) -> int:
+        """HBM blocks actively referenced by live/pinned sequences (excluding evictable prefix cache)."""
+        return self.offloader.num_hbm_blocks - len(self._free_hbm_slots) - len(self._prefix_lru)
 
     @property
     def free_host_blocks(self) -> int:
@@ -230,12 +289,69 @@ class KestrelPagedQwenEngine:
     def get_sequence(self, seq_id: str) -> PagedSequenceState | None:
         return self._sequences.get(seq_id)
 
+    def poll_background_transfers(self) -> dict[str, int]:
+        """Non-blocking poll of all in-flight D2H offloads and orphaned cancellations via ``Event.query()``.
+
+        Returns counts of newly freed HBM and Host blocks without stalling the GPU or CPU.
+        """
+        freed_hbm = 0
+        freed_host = 0
+
+        # 1. Reap host slots from cancelled early-return D2H transfers once DMA finishes
+        still_orphaned: list[tuple[int, list[int]]] = []
+        for tid, host_slots in self._orphaned_d2h:
+            tr = self.offloader._in_flight_batches.get(tid)
+            if tr is not None and tr.cuda_event is not None and not tr.cuda_event.query():
+                still_orphaned.append((tid, host_slots))
+                continue
+            self.offloader._in_flight_batches.pop(tid, None)
+            self._free_host_slot_list(host_slots)
+            freed_host += len(host_slots)
+        self._orphaned_d2h = still_orphaned
+
+        # 2. Complete any finished non-blocking D2H offloads and return physical HBM slots immediately
+        for seq_id, state in list(self._sequences.items()):
+            if state.tier == "offloading":
+                n = self.finish_offload_and_free_hbm(seq_id, synchronize=False)
+                if n > 0:
+                    freed_hbm += n
+
+        return {"freed_hbm_blocks": freed_hbm, "freed_host_blocks": freed_host}
+
+    def clear_prefix_cache(self) -> int:
+        """Evict all unreferenced (ref_count == 0) cached prefix blocks back to the free HBM pool."""
+        freed = 0
+        while self._prefix_lru:
+            bhash, slot = self._prefix_lru.popitem(last=False)
+            self._prefix_entries.pop(bhash, None)
+            self._free_hbm_slots.append(slot)
+            freed += 1
+            self.prefix_cache_evictions += 1
+        return freed
+
+    def _evict_prefix_blocks_lru(self, needed: int) -> int:
+        evicted = 0
+        while evicted < needed and self._prefix_lru:
+            bhash, slot = self._prefix_lru.popitem(last=False)
+            entry = self._prefix_entries.pop(bhash, None)
+            if entry is not None:
+                assert entry.ref_count == 0, "Attempted to evict referenced prefix block"
+                self._free_hbm_slots.append(slot)
+                evicted += 1
+                self.prefix_cache_evictions += 1
+        return evicted
+
     def _alloc_hbm_slots(self, count: int) -> list[int]:
         if count <= 0:
             return []
         if len(self._free_hbm_slots) < count:
+            self.poll_background_transfers()
+        if len(self._free_hbm_slots) < count:
+            self._evict_prefix_blocks_lru(count - len(self._free_hbm_slots))
+        if len(self._free_hbm_slots) < count:
             raise KestrelOOMError(
-                f"HBM KV pool exhausted: requested {count} blocks, only {len(self._free_hbm_slots)} free "
+                f"HBM KV pool exhausted: requested {count} blocks, only "
+                f"{len(self._free_hbm_slots)} free + {len(self._prefix_lru)} evictable "
                 f"(capacity={self.offloader.num_hbm_blocks}, active_seqs={len(self._sequences)})"
             )
         return [self._free_hbm_slots.popleft() for _ in range(count)]
@@ -248,6 +364,8 @@ class KestrelPagedQwenEngine:
         if count <= 0:
             return []
         if len(self._free_host_slots) < count:
+            self.poll_background_transfers()
+        if len(self._free_host_slots) < count:
             raise KestrelOOMError(
                 f"Pinned Host KV pool exhausted: requested {count} blocks, only {len(self._free_host_slots)} free"
             )
@@ -257,11 +375,102 @@ class KestrelPagedQwenEngine:
         for s in slots:
             self._free_host_slots.append(s)
 
+    def _release_hbm_block_ref(
+        self,
+        slot: int,
+        bhash: int | None,
+        *,
+        keep_in_prefix_cache: bool = True,
+    ) -> None:
+        """Release one sequence's reference to a physical HBM block (caching sealed blocks in LRU)."""
+        if bhash is not None and bhash in self._prefix_entries:
+            entry = self._prefix_entries[bhash]
+            entry.ref_count -= 1
+            if entry.ref_count <= 0:
+                entry.ref_count = 0
+                if self.enable_prefix_cache and keep_in_prefix_cache:
+                    self._prefix_lru[bhash] = entry.hbm_slot
+                    self._prefix_lru.move_to_end(bhash)
+                else:
+                    self._prefix_lru.pop(bhash, None)
+                    self._prefix_entries.pop(bhash, None)
+                    self._free_hbm_slots.append(entry.hbm_slot)
+            return
+        self._free_hbm_slots.append(slot)
+
+    def _register_sealed_prefix_blocks(self, state: PagedSequenceState) -> None:
+        """Register newly completed full blocks of ``state`` into the physical Radix prefix cache."""
+        if not self.enable_prefix_cache:
+            return
+        num_full = len(state.token_ids) // self.block_size
+        parent_hash: int | None = None
+        for blk_idx in range(num_full):
+            chunk = tuple(
+                state.token_ids[blk_idx * self.block_size : (blk_idx + 1) * self.block_size]
+            )
+            bhash = compute_next_block_hash(parent_hash, chunk)
+            parent_hash = bhash
+
+            existing_hash = state.prefix_hashes[blk_idx]
+            if existing_hash is not None:
+                continue
+
+            cur_slot = state.hbm_block_table[blk_idx]
+            existing = self._prefix_entries.get(bhash)
+            if existing is not None:
+                if existing.token_ids == chunk and existing.hbm_slot != cur_slot:
+                    # Deduplicate identical sealed block onto canonical physical HBM slot
+                    if existing.ref_count == 0:
+                        self._prefix_lru.pop(bhash, None)
+                    existing.ref_count += 1
+                    state.hbm_block_table[blk_idx] = existing.hbm_slot
+                    state.prefix_hashes[blk_idx] = bhash
+                    self._free_hbm_slots.append(cur_slot)
+                elif existing.token_ids == chunk:
+                    state.prefix_hashes[blk_idx] = bhash
+                continue
+
+            self._prefix_entries[bhash] = PhysPrefixEntry(
+                block_hash=bhash,
+                hbm_slot=cur_slot,
+                token_ids=chunk,
+                ref_count=1,
+            )
+            state.prefix_hashes[blk_idx] = bhash
+
+    def _match_prefix_blocks(self, token_ids: list[int]) -> tuple[list[int], list[int]]:
+        """Find longest chained prefix match in HBM physical Radix cache.
+
+        Always leaves at least 1 token (or the final block if exact multiple) to run through the
+        model so the caller receives accurate next-token logits without mutating shared blocks.
+        """
+        if not self.enable_prefix_cache or len(token_ids) <= self.block_size:
+            return [], []
+
+        max_match_blocks = (len(token_ids) - 1) // self.block_size
+        matched_slots: list[int] = []
+        matched_hashes: list[int] = []
+        parent_hash: int | None = None
+        for blk_idx in range(max_match_blocks):
+            chunk = tuple(
+                token_ids[blk_idx * self.block_size : (blk_idx + 1) * self.block_size]
+            )
+            bhash = compute_next_block_hash(parent_hash, chunk)
+            entry = self._prefix_entries.get(bhash)
+            if entry is None or entry.token_ids != chunk:
+                break
+            matched_slots.append(entry.hbm_slot)
+            matched_hashes.append(bhash)
+            parent_hash = bhash
+        return matched_slots, matched_hashes
+
     def _ensure_hbm_blocks_for_len(self, state: PagedSequenceState, target_len: int) -> None:
         needed_blocks = (target_len + self.block_size - 1) // self.block_size
         delta = needed_blocks - len(state.hbm_block_table)
         if delta > 0:
-            state.hbm_block_table.extend(self._alloc_hbm_slots(delta))
+            new_slots = self._alloc_hbm_slots(delta)
+            state.hbm_block_table.extend(new_slots)
+            state.prefix_hashes.extend([None] * delta)
 
     def _build_slot_mapping(self, block_table: list[int], start_pos: int, length: int) -> torch.Tensor:
         slots = [
@@ -272,7 +481,7 @@ class KestrelPagedQwenEngine:
         return torch.tensor(slots, dtype=torch.int64, device=self.device)
 
     # ------------------------------------------------------------------
-    # Core Paged Transformer Forward (Zero DynamicCache, Direct hbm_pool)
+    # Core Paged Transformer Forward (SDPA Full Prefill + Split-KV Triton)
     # ------------------------------------------------------------------
     @torch.no_grad()
     def _forward_packed(
@@ -284,20 +493,21 @@ class KestrelPagedQwenEngine:
         context_lens: torch.Tensor,  # [num_seqs]
         *,
         is_decode: bool,
+        is_cold_single_prefill: bool = False,
         query_starts: torch.Tensor | None = None,
         query_lens: torch.Tensor | None = None,
         max_q_len: int | None = None,
+        max_ctx_len: int | None = None,
         return_last_only: bool = True,
     ) -> torch.Tensor:
         """Run all Qwen2 transformer layers directly against ``self.offloader.hbm_pool``."""
         with _prof_ctx("kestrel_qwen_decode" if is_decode else "kestrel_qwen_prefill"):
-            hidden = self.embed_tokens(packed_input_ids)  # [T, hidden_size]
+            hidden = self.embed_tokens(packed_input_ids)
             total_tokens = int(packed_input_ids.shape[0])
 
-            # Compute exact HuggingFace Qwen2 rotary cos/sin for packed positions
             cos, sin = self.rotary_emb(hidden.unsqueeze(0), packed_positions.unsqueeze(0))
-            cos = cos.squeeze(0).unsqueeze(1)  # [T, 1, head_dim]
-            sin = sin.squeeze(0).unsqueeze(1)  # [T, 1, head_dim]
+            cos = cos.squeeze(0).unsqueeze(1)
+            sin = sin.squeeze(0).unsqueeze(1)
 
             for layer_idx, layer in enumerate(self.layers):
                 residual = hidden
@@ -324,7 +534,12 @@ class KestrelPagedQwenEngine:
                         context_lens,
                         scale=self.scale,
                         use_triton=self.use_triton,
+                        max_ctx_len=max_ctx_len,
                     )
+                elif is_cold_single_prefill:
+                    # Cold full prefill (past_len == 0): fused SDPA on contiguous (q, k, v) after
+                    # storing KV into hbm_pool — matches native HF/FlashAttention Tensor Core speed!
+                    attn_out = sdpa_full_prefill(q, k, v, scale=self.scale)
                 else:
                     assert query_starts is not None and query_lens is not None
                     attn_out = paged_attention_prefill(
@@ -338,6 +553,7 @@ class KestrelPagedQwenEngine:
                         scale=self.scale,
                         use_triton=self.use_triton,
                         max_q_len=max_q_len,
+                        max_ctx_len=max_ctx_len,
                     )
 
                 attn_out = attn_out.reshape(total_tokens, self.num_heads * self.head_dim)
@@ -354,7 +570,7 @@ class KestrelPagedQwenEngine:
             return self.lm_head(hidden)
 
     # ------------------------------------------------------------------
-    # Sequence Prefill, Incremental Append (Resume / Jump-Forward) & Decode
+    # Sequence Prefill (with Physical Radix Cache), CoW Fork, Append & Batched Decode
     # ------------------------------------------------------------------
     @torch.no_grad()
     def prefill_sequence(
@@ -363,25 +579,55 @@ class KestrelPagedQwenEngine:
         token_ids: list[int],
         *,
         return_all_logits: bool = False,
+        use_prefix_cache: bool = True,
     ) -> torch.Tensor:
-        """Allocate physical HBM blocks and prefill a fresh sequence (or recompute after eviction)."""
+        """Allocate physical HBM blocks (reusing Radix cached prefix blocks when available) and prefill."""
         if not token_ids:
             raise ValueError("token_ids cannot be empty")
         if seq_id in self._sequences:
             self.release_sequence(seq_id)
 
         state = PagedSequenceState(seq_id=seq_id, tier="hbm_active")
-        self._ensure_hbm_blocks_for_len(state, len(token_ids))
+
+        matched_slots: list[int] = []
+        matched_hashes: list[int] = []
+        if use_prefix_cache and self.enable_prefix_cache and not return_all_logits:
+            matched_slots, matched_hashes = self._match_prefix_blocks(token_ids)
+
+        # Promote matched prefix blocks BEFORE allocating miss blocks so they cannot be self-evicted!
+        for bhash in matched_hashes:
+            entry = self._prefix_entries[bhash]
+            if entry.ref_count == 0:
+                self._prefix_lru.pop(bhash, None)
+            entry.ref_count += 1
+
+        matched_tokens = len(matched_slots) * self.block_size
+        state.hbm_block_table = list(matched_slots)
+        state.prefix_hashes = list(matched_hashes)
+        state.last_prefix_hit_blocks = len(matched_slots)
+        if matched_slots:
+            self.prefix_cache_hits_blocks += len(matched_slots)
+
+        try:
+            self._ensure_hbm_blocks_for_len(state, len(token_ids))
+        except Exception:
+            # Roll back promoted prefix refs on OOM so invariants stay exact
+            for slot, bhash in zip(matched_slots, matched_hashes):
+                self._release_hbm_block_ref(slot, bhash, keep_in_prefix_cache=True)
+            raise
+
         state.token_ids = list(token_ids)
         self._sequences[seq_id] = state
 
-        inp = torch.tensor(token_ids, dtype=torch.long, device=self.device)
-        pos = torch.arange(0, len(token_ids), dtype=torch.long, device=self.device)
-        slot_map = self._build_slot_mapping(state.hbm_block_table, 0, len(token_ids))
+        q_tokens = token_ids[matched_tokens:]
+        q_len = len(q_tokens)
+        inp = torch.tensor(q_tokens, dtype=torch.long, device=self.device)
+        pos = torch.arange(matched_tokens, len(token_ids), dtype=torch.long, device=self.device)
+        slot_map = self._build_slot_mapping(state.hbm_block_table, matched_tokens, q_len)
         bt = torch.tensor([state.hbm_block_table], dtype=torch.int32, device=self.device)
         ctx = torch.tensor([len(token_ids)], dtype=torch.int32, device=self.device)
         q_starts = torch.tensor([0], dtype=torch.int32, device=self.device)
-        q_lens = torch.tensor([len(token_ids)], dtype=torch.int32, device=self.device)
+        q_lens = torch.tensor([q_len], dtype=torch.int32, device=self.device)
 
         out = self._forward_packed(
             inp,
@@ -390,16 +636,78 @@ class KestrelPagedQwenEngine:
             bt,
             ctx,
             is_decode=False,
+            is_cold_single_prefill=(matched_tokens == 0),
             query_starts=q_starts,
             query_lens=q_lens,
-            max_q_len=len(token_ids),
+            max_q_len=q_len,
+            max_ctx_len=len(token_ids),
             return_last_only=not return_all_logits,
         )
+        self._register_sealed_prefix_blocks(state)
         if self.offloader.is_cuda:
             ev = torch.cuda.Event()
             ev.record(torch.cuda.current_stream(self.device))
             state.last_compute_event = ev
         return out
+
+    @torch.no_grad()
+    def fork_sequence(self, src_seq_id: str, dst_seq_id: str) -> PagedSequenceState:
+        """Zero-copy CoW fork of ``src_seq_id`` for Parallel DAG / Best-of-N branches.
+
+        Sealed full blocks are shared via ``ref_count += 1``; any partial tail block is copied into
+        one private HBM slot so divergent decodes never overwrite sibling KV state.
+        """
+        src = self._sequences[src_seq_id]
+        if src.tier != "hbm_active":
+            raise RuntimeError(f"Can only fork hbm_active sequence (got tier={src.tier})")
+        if dst_seq_id in self._sequences:
+            self.release_sequence(dst_seq_id)
+
+        # Ensure all full blocks of src are registered in prefix table so ref_count tracks both branches
+        old_flag = self.enable_prefix_cache
+        self.enable_prefix_cache = True
+        self._register_sealed_prefix_blocks(src)
+        self.enable_prefix_cache = old_flag
+
+        num_full = len(src.token_ids) // self.block_size
+        has_partial = (len(src.token_ids) % self.block_size) > 0
+
+        dst_blocks: list[int] = []
+        dst_hashes: list[int | None] = []
+        for idx in range(num_full):
+            bhash = src.prefix_hashes[idx]
+            assert bhash is not None and bhash in self._prefix_entries
+            entry = self._prefix_entries[bhash]
+            if entry.ref_count == 0:
+                self._prefix_lru.pop(bhash, None)
+            entry.ref_count += 1
+            dst_blocks.append(entry.hbm_slot)
+            dst_hashes.append(bhash)
+
+        if has_partial:
+            try:
+                priv_slot = self._alloc_hbm_slots(1)[0]
+            except Exception:
+                for slot, bhash in zip(dst_blocks, dst_hashes):
+                    self._release_hbm_block_ref(slot, bhash, keep_in_prefix_cache=True)
+                raise
+            self.offloader.hbm_pool[priv_slot].copy_(
+                self.offloader.hbm_pool[src.hbm_block_table[num_full]]
+            )
+            dst_blocks.append(priv_slot)
+            dst_hashes.append(None)
+
+        dst = PagedSequenceState(
+            seq_id=dst_seq_id,
+            token_ids=list(src.token_ids),
+            hbm_block_table=dst_blocks,
+            prefix_hashes=dst_hashes,
+            tier="hbm_active",
+            last_compute_event=src.last_compute_event,
+            last_prefix_hit_blocks=num_full,
+        )
+        self._sequences[dst_seq_id] = dst
+        return dst
 
     @torch.no_grad()
     def append_and_prefill(
@@ -415,18 +723,19 @@ class KestrelPagedQwenEngine:
         state = self._sequences.get(seq_id)
         if state is None or state.tier == "evicted":
             full = (list(state.token_ids) if state else []) + list(new_token_ids)
-            return self.prefill_sequence(seq_id, full, return_all_logits=return_all_logits)
+            return self.prefill_sequence(
+                seq_id,
+                full,
+                return_all_logits=return_all_logits,
+                use_prefix_cache=(state is None or state.tier != "evicted"),
+            )
 
         if state.tier == "host_pinned":
             self.prefetch_sequence_async(seq_id)
         if state.tier == "prefetching":
             self.wait_prefetch_on_compute_stream(seq_id)
         if state.tier == "offloading":
-            # Early tool return before D2H finished: HBM blocks are still intact!
-            if state.pending_d2h_tid is not None:
-                self.offloader.synchronize_batch(state.pending_d2h_tid)
-                state.pending_d2h_tid = None
-            state.tier = "hbm_active"
+            self.cancel_offload_and_resume(seq_id)
 
         past_len = len(state.token_ids)
         new_total = past_len + len(new_token_ids)
@@ -449,11 +758,14 @@ class KestrelPagedQwenEngine:
             bt,
             ctx,
             is_decode=False,
+            is_cold_single_prefill=False,
             query_starts=q_starts,
             query_lens=q_lens,
             max_q_len=len(new_token_ids),
+            max_ctx_len=new_total,
             return_last_only=not return_all_logits,
         )
+        self._register_sealed_prefix_blocks(state)
         if self.offloader.is_cuda:
             ev = torch.cuda.Event()
             ev.record(torch.cuda.current_stream(self.device))
@@ -480,6 +792,8 @@ class KestrelPagedQwenEngine:
                 self.prefetch_sequence_async(sid)
             if state.tier == "prefetching":
                 self.wait_prefetch_on_compute_stream(sid)
+            if state.tier == "offloading":
+                self.cancel_offload_and_resume(sid)
             pos = len(state.token_ids)
             new_len = pos + 1
             self._ensure_hbm_blocks_for_len(state, new_len)
@@ -494,6 +808,7 @@ class KestrelPagedQwenEngine:
             tables.append(state.hbm_block_table)
 
         max_blks = max(len(bt) for bt in tables)
+        max_ctx = max(ctx_lens)
         padded_bt = [bt + [0] * (max_blks - len(bt)) for bt in tables]
 
         inp = torch.tensor(next_token_ids, dtype=torch.long, device=self.device)
@@ -509,7 +824,12 @@ class KestrelPagedQwenEngine:
             bt_t,
             ctx_t,
             is_decode=True,
+            max_ctx_len=max_ctx,
         )
+        for sid in seq_ids:
+            st = self._sequences[sid]
+            if len(st.token_ids) % self.block_size == 0:
+                self._register_sealed_prefix_blocks(st)
         if self.offloader.is_cuda:
             ev = torch.cuda.Event()
             ev.record(torch.cuda.current_stream(self.device))
@@ -518,23 +838,44 @@ class KestrelPagedQwenEngine:
         return out
 
     # ------------------------------------------------------------------
-    # Tool-Pause Dual-Stream Async KV Offload, HBM Free & Predictive Prefetch
+    # Tool-Pause Dual-Stream Async KV Offload, Early Cancel & Predictive Prefetch
     # ------------------------------------------------------------------
-    def offload_sequence_async(self, seq_id: str) -> int:
-        """Start coalesced non-blocking D2H offload of a paused sequence's physical KV blocks."""
+    def _count_shared_prefix_blocks(self, state: PagedSequenceState) -> int:
+        """Count contiguous leading blocks actively shared by other live sequences (ref_count > 1)."""
+        shared = 0
+        for bhash in state.prefix_hashes:
+            if bhash is not None and bhash in self._prefix_entries and self._prefix_entries[bhash].ref_count > 1:
+                shared += 1
+            else:
+                break
+        return shared
+
+    def offload_sequence_async(self, seq_id: str, *, keep_shared_prefix: bool = True) -> int:
+        """Start coalesced non-blocking D2H offload of a paused sequence's private KV blocks.
+
+        Shared prefix blocks (``ref_count > 1``) stay pinned in HBM automatically when
+        ``keep_shared_prefix=True`` so siblings never lose shared context and PCIe bandwidth is
+        spent only on private suffix blocks.
+        """
         state = self._sequences[seq_id]
-        if state.tier == "host_pinned":
-            return 0
+        if state.tier in ("host_pinned", "offloading"):
+            return state.pending_d2h_tid or 0
         if not state.hbm_block_table:
             state.tier = "host_pinned"
             return 0
 
-        n_blocks = len(state.hbm_block_table)
-        # Reuse existing host shadow slots when length matches, or reallocate cleanly
-        if len(state.host_block_table) != n_blocks:
+        shared_n = self._count_shared_prefix_blocks(state) if keep_shared_prefix else 0
+        state.pinned_prefix_blocks = shared_n
+        private_hbm_slots = state.hbm_block_table[shared_n:]
+        n_priv = len(private_hbm_slots)
+        if n_priv == 0:
+            state.tier = "hbm_active"
+            return 0
+
+        if len(state.host_block_table) != n_priv:
             if state.host_block_table:
                 self._free_host_slot_list(state.host_block_table)
-            state.host_block_table = self._alloc_host_slots(n_blocks)
+            state.host_block_table = self._alloc_host_slots(n_priv)
 
         tid = self._next_transfer_id
         self._next_transfer_id += 1
@@ -545,7 +886,7 @@ class KestrelPagedQwenEngine:
         )
         self.offloader.offload_blocks_async(
             tid,
-            state.hbm_block_table,
+            private_hbm_slots,
             state.host_block_table,
             compute_stream=compute_stream,
             ready_event=state.last_compute_event,
@@ -554,8 +895,31 @@ class KestrelPagedQwenEngine:
         state.tier = "offloading"
         return tid
 
+    def cancel_offload_and_resume(self, seq_id: str) -> bool:
+        """Early-tool-return fast-path: keep still-intact HBM blocks with 0 ms H2D reload stall."""
+        state = self._sequences[seq_id]
+        if state.tier != "offloading":
+            return False
+        if state.pending_d2h_tid is not None:
+            tid = state.pending_d2h_tid
+            state.pending_d2h_tid = None
+            tr = self.offloader._in_flight_batches.get(tid)
+            if tr is not None and tr.cuda_event is not None and not tr.cuda_event.query():
+                # Defer freeing the host destination slots until the async D2H DMA completes
+                self._orphaned_d2h.append((tid, list(state.host_block_table)))
+                state.host_block_table = []
+            else:
+                self.offloader._in_flight_batches.pop(tid, None)
+        state.pinned_prefix_blocks = 0
+        state.tier = "hbm_active"
+        return True
+
     def finish_offload_and_free_hbm(self, seq_id: str, *, synchronize: bool = True) -> int:
-        """Complete D2H offload and IMMEDIATELY return physical HBM slots to the free pool."""
+        """Complete D2H offload and IMMEDIATELY return private physical HBM slots to the free pool.
+
+        When ``synchronize=False``, checks ``cuda_event.query()`` non-blockingly and returns ``0``
+        if DMA is still in flight.
+        """
         state = self._sequences[seq_id]
         if state.tier != "offloading":
             return 0
@@ -569,29 +933,44 @@ class KestrelPagedQwenEngine:
                 self.offloader._in_flight_batches.pop(state.pending_d2h_tid, None)
             state.pending_d2h_tid = None
 
-        freed = len(state.hbm_block_table)
-        self._free_hbm_slot_list(state.hbm_block_table)
-        state.hbm_block_table = []
+        shared_n = state.pinned_prefix_blocks
+        priv_slots = state.hbm_block_table[shared_n:]
+        priv_hashes = state.prefix_hashes[shared_n:]
+        freed = len(priv_slots)
+
+        # Explicitly free private HBM slots (do NOT keep offloaded private blocks pinned in HBM LRU!)
+        for slot, bhash in zip(priv_slots, priv_hashes):
+            self._release_hbm_block_ref(slot, bhash, keep_in_prefix_cache=False)
+
+        state.hbm_block_table = state.hbm_block_table[:shared_n]
+        state.prefix_hashes = state.prefix_hashes[:shared_n]
         state.tier = "host_pinned"
         return freed
 
     def prefetch_sequence_async(self, seq_id: str) -> int:
-        """Allocate fresh HBM slots and launch coalesced non-blocking H2D prefetch on ``h2d_stream``."""
+        """Allocate fresh HBM slots for private suffix and launch coalesced non-blocking H2D prefetch."""
         state = self._sequences[seq_id]
         if state.tier == "hbm_active":
             return 0
         if state.tier == "offloading":
-            self.finish_offload_and_free_hbm(seq_id, synchronize=True)
+            # Early return while HBM is still resident — zero DMA reload needed!
+            self.cancel_offload_and_resume(seq_id)
+            return 0
         if state.tier == "prefetching":
             return state.pending_h2d_tid or 0
         if state.tier != "host_pinned" or not state.host_block_table:
-            raise RuntimeError(f"Sequence {seq_id!r} is not offloaded in host_pinned tier (tier={state.tier})")
+            raise RuntimeError(
+                f"Sequence {seq_id!r} is not offloaded in host_pinned tier (tier={state.tier})"
+            )
 
-        new_hbm_slots = self._alloc_hbm_slots(len(state.host_block_table))
+        new_priv_slots = self._alloc_hbm_slots(len(state.host_block_table))
         tid = self._next_transfer_id
         self._next_transfer_id += 1
-        self.offloader.prefetch_blocks_async(tid, state.host_block_table, new_hbm_slots)
-        state.hbm_block_table = new_hbm_slots
+        self.offloader.prefetch_blocks_async(tid, state.host_block_table, new_priv_slots)
+        state.hbm_block_table = state.hbm_block_table[: state.pinned_prefix_blocks] + new_priv_slots
+        state.prefix_hashes = state.prefix_hashes[: state.pinned_prefix_blocks] + (
+            [None] * len(new_priv_slots)
+        )
         state.pending_h2d_tid = tid
         state.tier = "prefetching"
         return tid
@@ -609,6 +988,7 @@ class KestrelPagedQwenEngine:
             if not self.offloader.is_cuda:
                 self.offloader.synchronize_batch(state.pending_h2d_tid)
             state.pending_h2d_tid = None
+        state.pinned_prefix_blocks = 0
         state.tier = "hbm_active"
         if release_host_shadow and state.host_block_table:
             self._free_host_slot_list(state.host_block_table)
@@ -624,15 +1004,18 @@ class KestrelPagedQwenEngine:
             self.offloader.synchronize_batch(state.pending_h2d_tid)
             state.pending_h2d_tid = None
         freed = len(state.hbm_block_table)
-        self._free_hbm_slot_list(state.hbm_block_table)
+        for slot, bhash in zip(state.hbm_block_table, state.prefix_hashes):
+            self._release_hbm_block_ref(slot, bhash, keep_in_prefix_cache=False)
         self._free_host_slot_list(state.host_block_table)
         state.hbm_block_table = []
+        state.prefix_hashes = []
+        state.pinned_prefix_blocks = 0
         state.host_block_table = []
         state.tier = "evicted"
         return freed
 
-    def release_sequence(self, seq_id: str) -> int:
-        """Completely release a finished sequence's HBM and Host physical slots."""
+    def release_sequence(self, seq_id: str, *, keep_prefix_cache: bool = True) -> int:
+        """Release a finished sequence's HBM and Host physical slots (retaining sealed prefix blocks in LRU)."""
         state = self._sequences.pop(seq_id, None)
         if state is None:
             return 0
@@ -641,32 +1024,73 @@ class KestrelPagedQwenEngine:
         if state.pending_h2d_tid is not None:
             self.offloader.synchronize_batch(state.pending_h2d_tid)
         freed = len(state.hbm_block_table)
-        self._free_hbm_slot_list(state.hbm_block_table)
+        for slot, bhash in zip(state.hbm_block_table, state.prefix_hashes):
+            self._release_hbm_block_ref(slot, bhash, keep_in_prefix_cache=keep_prefix_cache)
         self._free_host_slot_list(state.host_block_table)
         return freed
 
     def verify_slot_invariants(self) -> None:
-        """Assert strict physical slot exclusivity and zero leaks across HBM and Host pools."""
-        seen_hbm: set[int] = set()
+        """Assert strict physical slot accounting across live sequences, Radix prefix cache, and free lists."""
+        # Reap any finished orphaned transfers first
+        self.poll_background_transfers()
+        ref_counts_from_seqs: dict[int, int] = {}
+        priv_hbm_slots: set[int] = set()
         seen_host: set[int] = set()
+
         for state in self._sequences.values():
-            for s in state.hbm_block_table:
-                assert s not in seen_hbm, f"Duplicate HBM slot {s}"
-                seen_hbm.add(s)
+            assert len(state.hbm_block_table) == len(state.prefix_hashes)
+            for slot, bhash in zip(state.hbm_block_table, state.prefix_hashes):
+                if bhash is not None:
+                    assert bhash in self._prefix_entries, f"Dangling prefix hash {bhash}"
+                    assert self._prefix_entries[bhash].hbm_slot == slot
+                    ref_counts_from_seqs[bhash] = ref_counts_from_seqs.get(bhash, 0) + 1
+                else:
+                    assert slot not in priv_hbm_slots, f"Duplicate private HBM slot {slot}"
+                    priv_hbm_slots.add(slot)
             for s in state.host_block_table:
                 assert s not in seen_host, f"Duplicate Host slot {s}"
                 seen_host.add(s)
+
+        for _, orphan_slots in self._orphaned_d2h:
+            for s in orphan_slots:
+                assert s not in seen_host, f"Duplicate orphaned Host slot {s}"
+                seen_host.add(s)
+
+        prefix_hbm_slots: set[int] = set()
+        for bhash, entry in self._prefix_entries.items():
+            expected_rc = ref_counts_from_seqs.get(bhash, 0)
+            assert entry.ref_count == expected_rc, (
+                f"Prefix ref_count mismatch for {bhash}: {entry.ref_count} vs {expected_rc}"
+            )
+            assert entry.hbm_slot not in prefix_hbm_slots, f"Duplicate prefix HBM slot {entry.hbm_slot}"
+            assert entry.hbm_slot not in priv_hbm_slots, f"Prefix slot {entry.hbm_slot} also private"
+            prefix_hbm_slots.add(entry.hbm_slot)
+            if entry.ref_count == 0:
+                assert bhash in self._prefix_lru, f"Zero-ref prefix {bhash} missing from LRU"
+            else:
+                assert bhash not in self._prefix_lru, f"Active prefix {bhash} present in LRU"
+
+        assert len(self._prefix_lru) == sum(
+            1 for e in self._prefix_entries.values() if e.ref_count == 0
+        )
+
         free_hbm = set(self._free_hbm_slots)
         free_host = set(self._free_host_slots)
         assert len(free_hbm) == len(self._free_hbm_slots), "Duplicate slot in _free_hbm_slots"
         assert len(free_host) == len(self._free_host_slots), "Duplicate slot in _free_host_slots"
-        assert seen_hbm.isdisjoint(free_hbm), "HBM slot simultaneously allocated and free"
+
+        all_used_hbm = priv_hbm_slots | prefix_hbm_slots
+        assert all_used_hbm.isdisjoint(free_hbm), "HBM slot simultaneously allocated and free"
         assert seen_host.isdisjoint(free_host), "Host slot simultaneously allocated and free"
-        assert len(seen_hbm) + len(free_hbm) == self.offloader.num_hbm_blocks
-        assert len(seen_host) + len(free_host) == self.offloader.num_host_blocks
+        assert len(all_used_hbm) + len(free_hbm) == self.offloader.num_hbm_blocks, (
+            f"HBM slot leak: used={len(all_used_hbm)} free={len(free_hbm)} cap={self.offloader.num_hbm_blocks}"
+        )
+        assert len(seen_host) + len(free_host) == self.offloader.num_host_blocks, (
+            f"Host slot leak: used={len(seen_host)} free={len(free_host)} cap={self.offloader.num_host_blocks}"
+        )
 
     # ------------------------------------------------------------------
-    # High-Level Constrained (Jump-Forward) & Free-Form Generation APIs
+    # High-Level Constrained (GPU-Mask Jump-Forward) & Free-Form Generation APIs
     # ------------------------------------------------------------------
     @torch.no_grad()
     def generate_constrained(
@@ -680,8 +1104,9 @@ class KestrelPagedQwenEngine:
         enable_jump_forward: bool = True,
         continue_existing: bool = False,
         decoder: ConstrainedDecoder | None = None,
+        use_prefix_cache: bool = True,
     ) -> PagedGenerationResult:
-        """Generate strict JSON-Schema output with PagedAttention + Jump-Forward chunked prefill."""
+        """Generate strict JSON-Schema output with PagedAttention + GPU-side logit mask + Jump-Forward."""
         dec = decoder or ConstrainedDecoder(schema, tokenizer)
         state = dec.dfa.start_state
 
@@ -692,12 +1117,13 @@ class KestrelPagedQwenEngine:
         if continue_existing and seq_id in self._sequences:
             logits_t = self.append_and_prefill(seq_id, prompt_ids)
         else:
-            logits_t = self.prefill_sequence(seq_id, prompt_ids)
+            logits_t = self.prefill_sequence(seq_id, prompt_ids, use_prefix_cache=use_prefix_cache)
         if self.offloader.is_cuda:
             torch.cuda.synchronize(self.device)
         t_after_prefill = time.perf_counter()
 
-        last_logits = logits_t[-1].float().cpu().numpy()
+        prefix_hits = self._sequences[seq_id].last_prefix_hit_blocks
+        cur_logits = logits_t[-1]  # Stays on GPU — zero full-vocab D2H copy!
         forward_calls = 1
         generated: list[int] = []
         jf_events = 0
@@ -712,21 +1138,20 @@ class KestrelPagedQwenEngine:
                     jf_events += 1
                     jf_tokens += len(jf.forced_token_ids)
                     if dec.dfa.is_accepting(state) and not dec.dfa.transitions.get(state):
-                        # Still commit forced tokens into KV cache if conversation continues
                         self.append_and_prefill(seq_id, jf.forced_token_ids)
                         forward_calls += 1
                         break
                     logits_t = self.append_and_prefill(seq_id, jf.forced_token_ids)
-                    last_logits = logits_t[-1].float().cpu().numpy()
+                    cur_logits = logits_t[-1]
                     forward_calls += 1
                     continue
 
             if dec.dfa.is_accepting(state) and not dec.dfa.transitions.get(state):
                 break
 
-            masked = dec.apply_logit_mask(last_logits, state)
-            next_tid = int(np.argmax(masked))
-            if not np.isfinite(masked[next_tid]) or next_tid == tokenizer.eos_token_id:
+            # Mask & argmax directly on GPU (transfers a single 4-byte int, NOT 152K float32 logits!)
+            next_tid = dec.select_next_token_torch(cur_logits, state)
+            if next_tid is None or next_tid == tokenizer.eos_token_id:
                 break
 
             piece = tokenizer.id_to_piece(next_tid)
@@ -742,7 +1167,7 @@ class KestrelPagedQwenEngine:
                 break
 
             logits_t = self.decode_step(seq_id, next_tid)
-            last_logits = logits_t[-1].float().cpu().numpy()
+            cur_logits = logits_t[-1]
             forward_calls += 1
 
         if self.offloader.is_cuda:
@@ -767,6 +1192,7 @@ class KestrelPagedQwenEngine:
             wall_ms=round(wall_ms, 3),
             step_reduction_pct=round(max(0.0, reduction_pct), 2),
             used_triton=self.use_triton,
+            prefix_hit_blocks=prefix_hits,
         )
 
     @torch.no_grad()
@@ -781,6 +1207,7 @@ class KestrelPagedQwenEngine:
         stop_token_ids: set[int] | None = None,
         continue_existing: bool = False,
         on_token: Callable[[int, str], None] | None = None,
+        use_prefix_cache: bool = True,
     ) -> PagedGenerationResult:
         """Generate free-form text using PagedAttention KV cache (supports multi-turn resume)."""
         stops = set(stop_token_ids or set())
@@ -793,11 +1220,12 @@ class KestrelPagedQwenEngine:
         if continue_existing and seq_id in self._sequences:
             logits_t = self.append_and_prefill(seq_id, prompt_ids)
         else:
-            logits_t = self.prefill_sequence(seq_id, prompt_ids)
+            logits_t = self.prefill_sequence(seq_id, prompt_ids, use_prefix_cache=use_prefix_cache)
         if self.offloader.is_cuda:
             torch.cuda.synchronize(self.device)
         t_after_prefill = time.perf_counter()
 
+        prefix_hits = self._sequences[seq_id].last_prefix_hit_blocks
         generated: list[int] = []
         forward_calls = 1
         cur_logits = logits_t[-1].float()
@@ -834,4 +1262,5 @@ class KestrelPagedQwenEngine:
             wall_ms=round((t_end - t0) * 1000.0, 3),
             step_reduction_pct=0.0,
             used_triton=self.use_triton,
+            prefix_hit_blocks=prefix_hits,
         )
