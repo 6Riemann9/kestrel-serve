@@ -31,13 +31,20 @@ import torch
 from kestrel.agent.dag_runtime import LiveAgentRunResult, LiveStepRecord
 from kestrel.agent.tools import ToolCallResult, ToolRegistry, build_default_tool_registry
 from kestrel.agent.verifier import HeuristicStepVerifier, SpeculativeBranchPruner
-from kestrel.config import HardwareProfile, LeasePolicyConfig, LeasePolicyMode
+from kestrel.config import (
+    HardwareProfile,
+    LeasePolicyConfig,
+    LeasePolicyMode,
+    RouterConfig,
+    RoutingStrategy,
+)
 from kestrel.decoding.constrained_decoder import ConstrainedDecoder
 from kestrel.decoding.tokenizer import HFTokenizerAdapter, TokenizerProtocol
 from kestrel.engine.hardware_profile import get_hardware_profile
 from kestrel.engine.paged_qwen import KestrelOOMError, KestrelPagedQwenEngine, PagedGenerationResult
 from kestrel.kv.lease_manager import LeaseAction, evaluate_lease_costs
 from kestrel.kv.tool_latency import ToolLatencyEstimator
+from kestrel.router.prefix_router import PrefixAffinityRouter, WorkerDirectoryEntry
 from kestrel.telemetry.metrics import MetricsRegistry
 from kestrel.telemetry.tracer import SpanKind, TraceCollector
 
@@ -140,6 +147,7 @@ class LiveHFPagedRuntime:
         device: str = "auto",
         dtype: str = "auto",
         simulated_io_scale: float = 0.25,
+        enable_cuda_graphs: bool = False,
     ) -> LiveHFPagedRuntime:
         engine, hf_tok = KestrelPagedQwenEngine.from_pretrained(
             model_id,
@@ -148,6 +156,7 @@ class LiveHFPagedRuntime:
             block_size=block_size,
             device=device,
             dtype=dtype,
+            enable_cuda_graphs=enable_cuda_graphs,
         )
         adapter = HFTokenizerAdapter(hf_tok)
         return cls(
@@ -1240,6 +1249,9 @@ class LiveHFPagedRuntime:
             "device": str(self.engine.device),
             "dtype": str(self.engine.dtype),
             "used_triton": self.engine.use_triton,
+            "cuda_graphs_enabled": self.engine.cuda_graphs_enabled,
+            "captured_graph_batch_sizes": self.engine.captured_graph_batch_sizes,
+            "cuda_graph_replays": self.engine.cuda_graph_replays,
             "hbm_active_blocks": self.engine.active_hbm_blocks,
             "hbm_evictable_prefix_blocks": self.engine.evictable_prefix_blocks,
             "hbm_used_blocks": self.engine.used_hbm_blocks,
@@ -1256,4 +1268,102 @@ class LiveHFPagedRuntime:
             "total_bytes_h2d": self.engine.offloader.total_bytes_h2d,
             "metrics": self.metrics.snapshot(),
             "recent_jobs": self.tracer.recent_jobs(limit=25),
+        }
+
+
+class LiveHFClusterRuntime:
+    """Multi-replica real-weight HF PagedAttention cluster coordinated by ``PrefixAffinityRouter``.
+
+    Syncs each replica's physical HBM Radix prefix blocks incrementally via
+    ``KestrelPagedQwenEngine.drain_prefix_deltas()`` in O(|delta|) and routes incoming requests to
+    maximize real physical HBM prefix hits while spilling under worker overload.
+    """
+
+    def __init__(
+        self,
+        workers: dict[str, LiveHFPagedRuntime],
+        *,
+        router_config: RouterConfig | None = None,
+    ) -> None:
+        if not workers:
+            raise ValueError("LiveHFClusterRuntime requires at least one worker replica")
+        self.workers = dict(workers)
+        self.router = PrefixAffinityRouter(
+            router_config or RouterConfig(strategy=RoutingStrategy.KESTREL_PREFIX_AFFINITY)
+        )
+        for wid, rt in self.workers.items():
+            # Seed initial directory from existing physical HBM prefix blocks
+            initial_hashes = {h: "hbm" for h in rt.engine.hbm_prefix_hashes()}
+            rt.engine.drain_prefix_deltas()
+            self.router.register_worker(
+                WorkerDirectoryEntry(
+                    worker_id=wid,
+                    hardware=rt.hardware_profile,
+                    block_size=rt.engine.block_size,
+                    prefix_hashes=initial_hashes,
+                )
+            )
+
+    def sync_worker_deltas(self) -> None:
+        """Apply O(|delta|) physical Radix prefix additions/evictions and live load stats."""
+        for wid, rt in self.workers.items():
+            added, removed = rt.engine.drain_prefix_deltas()
+            deltas: dict[int, str | None] = {h: "hbm" for h in added}
+            for h in removed:
+                deltas[h] = None
+            queued = len(rt._pending_prefills)
+            active = len(rt._active_decodes)
+            cap = max(rt.engine.offloader.num_hbm_blocks, 1)
+            est_q_ms = queued * 45.0 + active * 12.0
+            self.router.apply_worker_delta(
+                wid,
+                prefix_deltas=deltas,
+                estimated_queue_wait_ms=est_q_ms,
+                active_seqs=active,
+                hbm_utilization=rt.engine.used_hbm_blocks / cap,
+                hbm_pressure=rt.engine.active_hbm_blocks / cap,
+            )
+
+    async def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        json_schema: dict[str, Any] | None = None,
+        enable_jump_forward: bool = True,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Route via PrefixAffinityRouter to the best live replica and run real paged inference."""
+        self.sync_worker_deltas()
+        first_rt = next(iter(self.workers.values()))
+        prompt_text = first_rt.format_messages(messages)
+        prompt_ids = first_rt.tokenizer.encode(prompt_text) or [1]
+        decision = self.router.route(prompt_ids, session_key=session_id)
+        chosen = self.workers[decision.selected_worker_id]
+
+        resp = await chosen.chat_completion(
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_schema=json_schema,
+            enable_jump_forward=enable_jump_forward,
+            session_id=session_id,
+        )
+        self.sync_worker_deltas()
+        resp["kestrel"]["worker_id"] = decision.selected_worker_id
+        resp["kestrel"]["routing"] = decision.to_dict()
+        return resp
+
+    def status_snapshot(self) -> dict[str, Any]:
+        self.sync_worker_deltas()
+        return {
+            "execution_mode": "hf_paged_cluster",
+            "router": {
+                "strategy": self.router.config.strategy.value,
+                "total_routed": self.router.total_routed,
+                "total_affinity_hits": self.router.total_affinity_hits,
+                "total_affinity_breaks": self.router.total_affinity_breaks,
+            },
+            "workers": {wid: rt.status_snapshot() for wid, rt in self.workers.items()},
         }

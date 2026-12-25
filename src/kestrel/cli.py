@@ -22,6 +22,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         device=args.device,
         dtype=args.dtype,
         host_blocks=args.host_blocks,
+        enable_cuda_graphs=args.cuda_graphs,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
@@ -76,6 +77,11 @@ def main() -> None:
     p_serve.add_argument("--hardware", default="colab-t4-qwen7b")
     p_serve.add_argument("--hbm-blocks", type=int, default=256)
     p_serve.add_argument("--host-blocks", type=int, default=2048)
+    p_serve.add_argument(
+        "--cuda-graphs",
+        action="store_true",
+        help="Capture bucketed torch.cuda.CUDAGraph decode steps on CUDA GPUs (--backend hf)",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     p_bench = sub.add_parser("bench", help="Run 5-Policy Ablation Matrix benchmark")

@@ -318,3 +318,55 @@ async def test_live_hf_runtime_tight_hbm_admission_headroom_prevents_decode_boun
     engine.verify_slot_invariants()
     assert engine.active_hbm_blocks == 0
 
+
+async def test_live_hf_cluster_runtime_routes_shared_prefixes_to_warm_real_replica() -> None:
+    """Verify O(|delta|) PrefixAffinityRouter routes real Qwen2 requests to the warm physical HBM replica."""
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
+    from kestrel.engine.live_runtime import LiveHFClusterRuntime, LiveHFPagedRuntime
+    from kestrel.engine.paged_qwen import KestrelPagedQwenEngine
+
+    torch.manual_seed(303)
+    tok = SimpleSubwordTokenizer()
+    cfg = Qwen2Config(
+        vocab_size=tok.vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+    )
+    m0 = Qwen2ForCausalLM(cfg)
+    m1 = Qwen2ForCausalLM(cfg)
+    m1.load_state_dict(m0.state_dict())
+
+    e0 = KestrelPagedQwenEngine(m0, num_hbm_blocks=64, num_host_blocks=64, block_size=8, device="cpu", dtype=torch.float32)
+    e1 = KestrelPagedQwenEngine(m1, num_hbm_blocks=64, num_host_blocks=64, block_size=8, device="cpu", dtype=torch.float32)
+    rt0 = LiveHFPagedRuntime(e0, tok, model_id="Qwen/Cluster-Micro")
+    rt1 = LiveHFPagedRuntime(e1, tok, model_id="Qwen/Cluster-Micro")
+    cluster = LiveHFClusterRuntime({"gpu-0": rt0, "gpu-1": rt1})
+
+    shared_sys = "System: Kestrel distributed prefix routing verification prompt with shared blocks. " * 3
+    # Warm replica gpu-0 directly with shared_sys prefix via first routed request
+    r1 = await cluster.chat_completion(
+        messages=[{"role": "system", "content": shared_sys}, {"role": "user", "content": "Query A"}],
+        max_tokens=4,
+    )
+    first_worker = r1["kestrel"]["worker_id"]
+
+    # Subsequent requests sharing the same system prefix MUST stick to the warm replica and hit HBM Radix cache!
+    r2 = await cluster.chat_completion(
+        messages=[{"role": "system", "content": shared_sys}, {"role": "user", "content": "Query B"}],
+        max_tokens=4,
+    )
+    assert r2["kestrel"]["worker_id"] == first_worker
+    assert r2["kestrel"]["routing"]["matched_hbm_blocks"] >= 2
+    assert r2["kestrel"]["prefix_hit_blocks"] >= 2
+    assert cluster.router.total_affinity_hits >= 1
+    e0.verify_slot_invariants()
+    e1.verify_slot_invariants()
+

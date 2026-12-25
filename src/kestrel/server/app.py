@@ -227,6 +227,7 @@ def create_app(
     device: str = "auto",
     dtype: str = "auto",
     host_blocks: int = 2048,
+    enable_cuda_graphs: bool = False,
     hf_runtime: Any | None = None,
 ) -> FastAPI:
     """Create configured Kestrel FastAPI application instance.
@@ -268,6 +269,7 @@ def create_app(
             device=device,
             dtype=dtype,
             simulated_io_scale=simulated_io_scale,
+            enable_cuda_graphs=enable_cuda_graphs,
         )
 
     execution_mode = "hf_paged_runtime" if live_hf is not None else "simulator"
@@ -301,6 +303,7 @@ def create_app(
             payload["model_id"] = live_hf.model_id
             payload["device"] = str(live_hf.engine.device)
             payload["used_triton"] = live_hf.engine.use_triton
+            payload["cuda_graphs_enabled"] = live_hf.engine.cuda_graphs_enabled
         return payload
 
     @app.get("/metrics", response_class=PlainTextResponse)
