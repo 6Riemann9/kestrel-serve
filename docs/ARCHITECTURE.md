@@ -8,20 +8,20 @@
 
 ```mermaid
 flowchart TB
-    Client["Unmodified OpenAI SDK / LangGraph / MCP Agent\n(Standard /v1/chat/completions · tools · tool_calls · SSE)"] --> Proxy["Kestrel Transparent Proxy\n(src/kestrel/proxy/server.py)"]
+    Client["Unmodified OpenAI SDK / LangGraph / MCP Agent\n(Standard /v1/chat/completions · tools · tool_calls · SSE)"] --> Proxy["Kestrel Transparent Proxy\n(src/kestrel/proxy/server.py · /metrics · /kestrel/stats)"]
     OneShot["Background 1-Shot / Batch Traffic"] --> Proxy
 
     subgraph Proxy["Kestrel Tool-RTT Control Plane"]
         direction LR
-        Session["Session & Protocol Sniffer\n(X-Kestrel-Session-Id or blake2b(sys+user0)\nParses JSON & streaming SSE tool_calls)"]
-        RTT["ToolLatencyEstimator\n(Online per-tool p25/p50/p90 + EWMA)"]
+        Session["Session & Protocol Sniffer\n(X-Kestrel-Session-Id or full-prefix BLAKE2b\nSSE error passthrough · idle TTL sweep)"]
+        RTT["ToolLatencyEstimator\n(Zero-prior online per-tool p25/p50/p90 + EWMA)"]
         LeaseTag["kv_transfer_params Injector\n(kestrel_tier · kestrel_lease_ttl_s\nkestrel_release_sessions · max_offload_tokens)"]
         Prewarm["Predictive GPU Pre-Warmer\n(delay = p50 - lead_ms · priority=10\nmax_tokens=1 · Early-Return Cancel)"]
         Session --> RTT --> Prewarm
         Session --> LeaseTag
     end
 
-    Proxy -- "Standard OpenAI HTTP + kv_transfer_params" --> VLLM["Official Unmodified vLLM V1 (>= 0.35.0)\n(vllm serve --kv-transfer-config ...)"]
+    Proxy -- "Standard OpenAI HTTP + kv_transfer_params" --> VLLM["Official Unmodified vLLM V1 (>= 0.35.0)\n(vllm serve --scheduling-policy priority --kv-transfer-config ...)"]
 
     subgraph VLLM["vLLM V1 EngineCore"]
         direction LR
@@ -36,12 +36,15 @@ flowchart TB
 
 Official `vLLM 0.35.0` loads external CPU KV eviction policies without modifying vLLM via `CachePolicyFactory.get_cache_policy_cls(eviction_policy, cache_policy_module_path)`.
 
-### 2.1 Why vLLM's Built-In `LRUCachePolicy` Thrashes Under Multi-Tenant Agent Traffic
+### 2.1 Why Built-In `LRU`, `ARC`, and `store_threshold=2` Fall Short on Multi-Tenant Agent Traffic
 
 In vLLM 0.35.0's `OffloadingConnector`:
-- `OnComputeStoreHandler` writes newly computed KV chunks to CPU RAM indiscriminately.
+- `OnComputeStoreHandler` writes newly computed KV chunks to CPU RAM indiscriminately unless filtered by `store_threshold` or per-request `max_offload_tokens`.
 - While vLLM 0.35.0 implements internal `RetentionLeases` (`cpu.retain` / `cpu.release`), `ChatCompletionRequest` in the OpenAI HTTP entrypoint currently exposes `kv_transfer_params` rather than `kv_hints`.
-- Consequently, when ephemeral 1-shot traffic streams through a shared vLLM server with a bounded CPU offload pool, plain LRU places 1-shot chunks at the MRU head and evicts paused multi-turn Agents waiting on 1–30 s external tools — turning CPU offloading into pure PCIe D2H write overhead with `0%` reuse (verified in our L4 benchmark: `1,920.8 ms` P95 TTFT vs `1,805.1 ms` GPU-only, `9,884 MiB` wasted D2H writes).
+- In our 6-stack continuous concurrent stream benchmark on NVIDIA L4 (`Qwen/Qwen2.5-7B-Instruct` BF16, `3.5 GiB` CPU pool):
+  - **Built-in `LRU`**: Ephemeral 1-shot chunks enter at the MRU head and evict paused Agents (`23.1 GiB` wasted D2H, only `242 MiB` reused, `10,903 ms` P95 — worse than GPU-only!).
+  - **Built-in `ARC`**: Turn 1 of every Agent is a single-access entry in `T1`; 1-shot churn evicts it before Turn 2 arrives, so Turn 2 misses and **never promotes to `T2`** (`23.7 GiB` wasted D2H, **`0 MiB` reused**!).
+  - **Built-in `LRU + store_threshold=2`**: Eliminates 1-shot D2H write amplification (`2.85 GiB`), but **misses 100% of Turn 1 → Turn 2 pauses** (`7,546 ms` Turn 2 P50) because Turn 1 has only been offered once.
 
 ### 2.2 `KestrelToolAwarePolicy` Design & Invariants
 
@@ -50,27 +53,33 @@ In vLLM 0.35.0's `OffloadingConnector`:
 | Eviction Class | Order | Membership | Behavior |
 |---:|---:|---|---|
 | **Class 0** | Evicted **1st** | `kestrel_tier == "ephemeral"` OR sessions freed by `kestrel_release_sessions` (`finish_reason == "stop"`) | Cached opportunistically when CPU RAM is free; immediately reclaimed first under capacity pressure. |
-| **Class 1** | Evicted **2nd** | Unclassified requests OR Agent sessions whose dynamic Tool-RTT lease has expired | Lazy O(log S) min-heap (`_expiry_heap`) automatically demotes expired leases so crashed clients never leak CPU RAM. |
-| **Class 2** | Evicted **Last** | Active Tool-Wait Agents (`kestrel_session_id` + `kestrel_lease_ttl_s > 0`) OR native vLLM `chunk.retained` | Protected across tool execution pauses; multi-session shared prefix tracking (`_key_sessions`) keeps shared prompts protected until the last active holder finishes or expires. |
+| **Class 2 Excess** | Evicted **2nd** *(quota guard)* | Class 2 chunks exceeding `max_leased_ratio` (default `85%`) of `cache_capacity` | Sheds excess leased chunks in **Earliest-Deadline-First (EDF)** order (`_key_max_expiry`) so a burst of leased agents can never starve Class 1 normal traffic. |
+| **Class 1** | Evicted **3rd** | Unclassified requests OR Agent sessions whose dynamic Tool-RTT lease has expired | Lazy O(log S) min-heap (`_expiry_heap`) automatically demotes expired leases so crashed clients never leak CPU RAM. |
+| **Class 2** | Evicted **Last** *(EDF fallback)* | Active Tool-Wait Agents (`kestrel_session_id` + `kestrel_lease_ttl_s > 0`) OR native vLLM `chunk.retained` (`+inf` expiry) | Protected from Turn 1 across tool pauses; multi-session shared prefix tracking (`_key_sessions`) keeps shared prompts protected until the last active holder finishes or expires. |
 
 **Strict `CPUOffloadingManager` Contract Invariants**:
 1. Only chunks with `ref_cnt == 0` live in `_buckets[0..2]` (maintained strictly via `mark_evictable` / `mark_non_evictable`).
-2. `evict(n, protected)` is **100% atomic**: if fewer than `n` non-protected evictable chunks exist across all 3 tiers, returns `None` with zero state mutation.
+2. `evict(n, protected)` is **100% atomic**: if fewer than `n` non-protected evictable chunks exist across all tiers, returns `None` with zero state mutation.
 3. Within each tier, `on_request_finished` touches keys in reverse prefix order (tail → head) so shallow/shared prefix blocks stay warmer than deep private suffix blocks.
 
 ---
 
 ## 3. Transparent OpenAI Tool-RTT Proxy (`src/kestrel/proxy/server.py`)
 
-Sits cleanly in front of `vllm serve` and exposes standard `/v1/chat/completions`, `/v1/models`, `/health`, and `/kestrel/stats`:
+Sits cleanly in front of `vllm serve --scheduling-policy priority` and exposes standard `/v1/chat/completions`, `/v1/models`, `/health`, `/kestrel/stats`, and Prometheus **`/metrics`**:
 
-1. **Zero-Header Automatic Session Derivation**: Uses `X-Kestrel-Session-Id` if supplied, otherwise deterministically hashes the leading `(system, first_user)` messages via `blake2b` so standard `openai.AsyncOpenAI` multi-turn conversations map stably to one `session_id` across tool loops without any client modifications.
-2. **Dual-Path `tool_calls` Interception (JSON & Streaming SSE)**:
-   - Streaming responses yield every raw byte chunk immediately with zero buffering while incrementally assembling `delta.tool_calls` and `finish_reason`.
-   - When `finish_reason == "tool_calls"` (or non-empty `tool_calls`), starts the session's tool-wait timer; when the next turn arrives, observes true wall-clock RTT into `ToolLatencyEstimator` (`p25/p50/p90` + Bayesian cold-start shrinkage).
-   - When `finish_reason == "stop"`, queues `session_id` into `_pending_releases` and piggybacks `kestrel_release_sessions` onto the next upstream request to immediately demote dead KV chunks to Class 0.
-3. **Ephemeral Write-Amplification Gating**: Requests without `tools`, `role="tool"`, or an active session are tagged `kestrel_tier="ephemeral"` and (when `gate_ephemeral_offload=True`) assigned `kv_transfer_params["max_offload_tokens"] = 0` — verified on L4 to cut PCIe D2H write volume by **`79.6%`** (`9,884 MiB → 2,016 MiB`).
-4. **Predictive GPU KV Pre-Warming**: For long contexts (`>= min_prefetch_chars`) calling slow tools (`p50 >= min_prefetch_rtt_ms`), schedules an async background pre-warm at `delay = max(0, p50 - prefetch_lead_ms)` sending `max_tokens=1, priority=10, max_offload_tokens=0` (bounded by `max_concurrent_prefetches`). On L4 (`Qwen2.5-7B` BF16, `10,261` tok), this hides `100%` of the reactive `50.7 ms` CPU→GPU reload stall (`157.9 ms → 102.3 ms`, matching the `103.6 ms` hot GPU floor). If the tool returns early, the pending timer is immediately cancelled.
+1. **Full-Prefix Collision-Free Session Derivation & Multi-Turn Safety**:
+   - Uses `X-Kestrel-Session-Id` if supplied; otherwise incrementally hashes the **full** first `system` message and **full** first `user` message via `blake2b(digest_size=12)` (avoiding prefix-truncation collisions on long boilerplate prompts).
+   - Multi-turn conversations without OpenAI `tools` (`len(messages) >= 3` with an `assistant` turn) and requests with explicit session headers are preserved as `agent_lease` rather than misclassified as `ephemeral`.
+2. **Production SSE Handling, Error Passthrough & Zombie Sweep**:
+   - Opens the upstream stream via `client.build_request` + `client.send(stream=True)` **before** returning `StreamingResponse`: non-200 errors (`400`/`422`/`500`/`503`) propagate with their exact upstream HTTP status and body instead of wrapping errors in `200 text/event-stream`.
+   - Checks `request.is_disconnected()` during streaming, closes upstream handles in `finally`, and avoids triggering prefetches on aborted streams.
+   - `_sweep_stale_sessions(now, exclude_session_id=session_id)` evicts abandoned sessions idle beyond `session_idle_ttl_s` (default `600 s`), cancels any pending prefetch task, and queues `kestrel_release_sessions` to free CPU RAM.
+3. **Zero-Prior Online Tool-RTT Profiling & Predictive Pre-Warming**:
+   - Cold-start guard (`ToolLatencyEstimator.has_profile`): never blindly guesses pre-warm timings on an unseen tool; relies on CPU lease protection during the first observed call, then automatically schedules `priority=10, max_tokens=1, max_offload_tokens=0` pre-warms for slow tools (`p50 >= min_prefetch_rtt_ms`) while skipping fast tools (`git_status` ~280 ms).
+   - Verified on L4 with `--scheduling-policy priority`: pre-warms yield cleanly to foreground traffic, improving cluster Decode ITL P95 by `24.9–28.3%` while cutting `10,261`-tok single-session TTFT from `156.5 ms` reactive CPU reload down to `101.3 ms` (matching the `103.0 ms` hot GPU floor).
+4. **Ephemeral Write-Amplification Gating**:
+   - Single-turn 1-shot requests are tagged `kestrel_tier="ephemeral"` and (when `gate_ephemeral_offload=True`) assigned `kv_transfer_params["max_offload_tokens"] = 0` — verified on L4 to cut PCIe D2H write volume by **`87.4%`** (`23,132 MiB → 2,905 MiB`) while boosting useful H2D reuse to `6,020 MiB`.
 
 ---
 

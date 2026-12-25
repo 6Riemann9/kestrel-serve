@@ -25,19 +25,20 @@ def build_notebook(out_path: Path) -> None:
 
     cells.append(
         nbf.v4.new_markdown_cell(
-            """# Kestrel — Official vLLM V1 Out-of-Tree KV Offload Policy & OpenAI Proxy Benchmark (Colab L4 / A100 / T4)
+            """# Kestrel — Official vLLM V1 6-Stack Continuous-Stream Benchmark (Colab L4 / A100 / T4)
 
-This notebook reproduces **100% genuine industrial benchmarks against official unmodified `vLLM >= 0.35.0`** using full natural GPU VRAM (`--gpu-memory-utilization 0.90`, zero artificial GPU shrinkage):
+This notebook reproduces **100% genuine industrial benchmarks against official unmodified `vLLM >= 0.35.0`** (`--scheduling-policy priority`, `--gpu-memory-utilization 0.90`, zero artificial GPU shrinkage, zero pre-seeded latency priors):
 
 - On **L4 (24 GB) / A100 (40 GB)**: Runs unquantized **BF16 `Qwen/Qwen2.5-7B-Instruct`** (`~4.85 GiB` / `~80K` tokens natural GPU KV cache on L4).
 - On **T4 (16 GB)**: Automatically switches to **`Qwen/Qwen2.5-7B-Instruct-AWQ`**.
 
 ### Experiments Executed
-1. **Exp 1 — Exact 4-Tier Physical TTFT Breakdown (`6K` & `10K` tok)**: Cold GPU Prefill vs Hot GPU Prefix Hit vs Official vLLM `OffloadingConnector` Reactive CPU Reload vs Kestrel Predictive GPU Pre-Warm.
-2. **Exp 2 — Multi-Tenant Stress Test (`6×6K` Tool-Calling Agents + Ephemeral 1-Shot Churn Wave)**: Head-to-head across **Stack A** (Official vLLM GPU-Only), **Stack B** (Official vLLM Native `OffloadingConnector` LRU), **Stack C1** (Official vLLM + Out-of-Tree `KestrelToolAwarePolicy` + Proxy Prefetch, no `max_offload_tokens=0` gating), and **Stack C2** (Full Kestrel + Ephemeral Offload Gating).
-3. **Exp 3 — Real Unmodified External `openai.AsyncOpenAI` Multi-Turn Coding Agent E2E**: Zero custom client headers, real `Qwen2.5-7B` `tool_calls`, sandboxed execution, and streamed final answer through `KestrelVLLMProxy` → official `vllm serve`.
+1. **Exp 1 — 6-Stack Continuous Async Mixed Concurrent Stream (`10×5K` Staggered Agents × 3 Tool Turns + Non-Stop Ephemeral Stream)**:
+   Head-to-head across **Stack 1** (Official vLLM GPU-Only), **Stack 2** (Native `OffloadingConnector` `lru`), **Stack 3** (Native `OffloadingConnector` `arc`), **Stack 4** (Native `lru` + `store_threshold=2`), **Stack 5** (`KestrelToolAwarePolicy` + Zero-Prior Online Prefetch, no gating), and **Stack 6** (Full Kestrel + Ephemeral Gate + Zero-Prior Online Prefetch), measuring Slow-Tool Resume TTFT (Turn 2 vs Turn 4), Foreground Streaming Decode ITL (P50/P95/P99), background throughput, and official vLLM `/metrics` PCIe DMA.
+2. **Exp 2 — Exact 4-Tier Physical TTFT Breakdown (`6K` & `10K` tok)**: Cold GPU Prefill vs Hot GPU Prefix Hit vs Official vLLM Reactive CPU Reload vs Kestrel Predictive GPU Pre-Warm.
+3. **Exp 3 — Real Unmodified External `openai.AsyncOpenAI` Multi-Turn Coding Agent E2E**: Zero custom client headers, real `Qwen2.5-7B` `tool_calls`, sandboxed execution, and final answer through `KestrelVLLMProxy` → official `vllm serve`.
 
-> **Colab Setup**: Choose **Runtime → Change runtime type → L4 GPU** (recommended, ~9 min total).
+> **Colab Setup**: Choose **Runtime → Change runtime type → L4 GPU** (recommended, ~12–15 min total).
 """
         )
     )
@@ -67,7 +68,7 @@ if not os.path.exists("pyproject.toml"):
         subprocess.run(["git", "-C", REPO_DIR, "pull", "--ff-only"], check=False)
     os.chdir(REPO_DIR)
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm", "openai", "httpx", "matplotlib"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm", "openai", "httpx", "matplotlib", "fastapi", "uvicorn"])
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
 for p in (os.path.abspath("src"), os.path.abspath(".")):
     if p not in sys.path:
@@ -87,19 +88,24 @@ print(f"Official vLLM {vllm.__version__} ready | Out-of-tree plugin verified: {c
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 2: Run full 4-stack official vLLM benchmark + 4-tier TTFT probe + real OpenAI SDK Agent E2E
+            """# Cell 2: Run full 6-stack official vLLM continuous-stream benchmark + 4-tier probe + OpenAI E2E
 from pathlib import Path
 
 from benchmarks.run_vllm_benchmark import run_all_vllm_benchmarks
 
-results = run_all_vllm_benchmarks(out_dir=Path("results/vllm_gpu"), cpu_offload_gib=2.5)
+results = run_all_vllm_benchmarks(
+    out_dir=Path("results/vllm_gpu"),
+    cpu_offload_gib=3.5,
+    num_agents=10,
+    ephemeral_concurrency=1,
+)
 """
         )
     )
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 3: Display verified 4-panel industrial benchmark summary
+            """# Cell 3: Display verified 4-panel 6-stack industrial benchmark summary
 import json
 
 from IPython.display import Image, display
@@ -113,7 +119,7 @@ print("\\nReal OpenAI SDK Agent E2E:", json.dumps(results["exp_3_real_openai_age
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 4: Print full verified JSON report (all 4 stacks, official vLLM /metrics & proxy stats)
+            """# Cell 4: Print full verified JSON report (all 6 stacks, official vLLM /metrics & proxy stats)
 import json
 
 print(json.dumps(results, indent=2))
@@ -123,10 +129,10 @@ print(json.dumps(results, indent=2))
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 5: Optional — inspect KestrelToolAwarePolicy live eviction class behavior locally
+            """# Cell 5: Optional — inspect KestrelToolAwarePolicy live 3-tier EDF quota behavior locally
 from kestrel.vllm_plugin.cache_policy import KestrelToolAwarePolicy
 
-policy = KestrelToolAwarePolicy(cache_capacity=4)
+policy = KestrelToolAwarePolicy(cache_capacity=10, max_leased_ratio=0.85)
 print("Initialized out-of-tree vLLM V1 CachePolicy:", type(policy).__name__, "capacity=", policy.cache_capacity)
 """
         )
