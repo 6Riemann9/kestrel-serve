@@ -64,22 +64,24 @@ In vLLM 0.35.0's `OffloadingConnector`:
 
 ---
 
-## 3. Transparent OpenAI Tool-RTT Proxy (`src/kestrel/proxy/server.py`)
+## 3. Transparent Multi-Backend OpenAI Tool-RTT Proxy (`src/kestrel/proxy/server.py`)
 
-Sits cleanly in front of `vllm serve --scheduling-policy priority` and exposes standard `/v1/chat/completions`, `/v1/models`, `/health`, `/kestrel/stats`, and Prometheus **`/metrics`**:
+Sits cleanly in front of one or more `vllm serve --scheduling-policy priority --max-num-batched-tokens 512` instances (`--vllm-urls`) and exposes standard `/v1/chat/completions`, `/v1/models`, `/health`, `/kestrel/stats`, and Prometheus **`/metrics`**:
 
-1. **Full-Prefix Collision-Free Session Derivation & Multi-Turn Safety**:
-   - Uses `X-Kestrel-Session-Id` if supplied; otherwise incrementally hashes the **full** first `system` message and **full** first `user` message via `blake2b(digest_size=12)` (avoiding prefix-truncation collisions on long boilerplate prompts).
+1. **Multi-Backend Rendezvous (HRW) Affinity, Stateless Replicas & Circuit-Breaker Failover**:
+   - Uses `X-Kestrel-Session-Id` if supplied; otherwise incrementally hashes the **full** first `system` message and **full** first `user` message via `blake2b(digest_size=12)` (preventing truncation collisions).
+   - Routes multi-turn Agent sessions via deterministic Rendezvous hashing `blake2b(f"{session_id}@{backend_url}")` so **multiple stateless Proxy replicas** behind Nginx/ALB deterministically agree on the exact same vLLM node without requiring shared sticky memory.
+   - Breaks hotspot affinity only if the primary node's in-flight queue exceeds the least-loaded healthy peer by `max_backend_imbalance` (default `4`), routes 1-shot ephemeral traffic via least-in-flight load balancing, maintains per-backend `pending_releases` queues, and triggers cooldown failover on transport errors or HTTP `502/503/504`.
    - Multi-turn conversations without OpenAI `tools` (`len(messages) >= 3` with an `assistant` turn) and requests with explicit session headers are preserved as `agent_lease` rather than misclassified as `ephemeral`.
 2. **Production SSE Handling, Error Passthrough & Zombie Sweep**:
    - Opens the upstream stream via `client.build_request` + `client.send(stream=True)` **before** returning `StreamingResponse`: non-200 errors (`400`/`422`/`500`/`503`) propagate with their exact upstream HTTP status and body instead of wrapping errors in `200 text/event-stream`.
    - Checks `request.is_disconnected()` during streaming, closes upstream handles in `finally`, and avoids triggering prefetches on aborted streams.
    - `_sweep_stale_sessions(now, exclude_session_id=session_id)` evicts abandoned sessions idle beyond `session_idle_ttl_s` (default `600 s`), cancels any pending prefetch task, and queues `kestrel_release_sessions` to free CPU RAM.
 3. **Zero-Prior Online Tool-RTT Profiling & Predictive Pre-Warming**:
-   - Cold-start guard (`ToolLatencyEstimator.has_profile`): never blindly guesses pre-warm timings on an unseen tool; relies on CPU lease protection during the first observed call, then automatically schedules `priority=10, max_tokens=1, max_offload_tokens=0` pre-warms for slow tools (`p50 >= min_prefetch_rtt_ms`) while skipping fast tools (`git_status` ~280 ms).
-   - Verified on L4 with `--scheduling-policy priority`: pre-warms yield cleanly to foreground traffic, improving cluster Decode ITL P95 by `24.9–28.3%` while cutting `10,261`-tok single-session TTFT from `156.5 ms` reactive CPU reload down to `101.3 ms` (matching the `103.0 ms` hot GPU floor).
+   - Cold-start guard (`ToolLatencyEstimator.has_profile`): never blindly guesses pre-warm timings on an unseen tool; relies on CPU lease protection during the first observed call, then automatically schedules `priority=10, max_tokens=1, max_offload_tokens=0` pre-warms against the session's pinned vLLM backend for slow tools (`p50 >= min_prefetch_rtt_ms`) while skipping fast tools (`git_status` ~10.5 ms).
+   - Verified on L4 with `--scheduling-policy priority --max-num-batched-tokens 512`: achieved `11/11` (`100%`) pre-warm readiness before real `pytest` subprocesses returned, cutting Turn 4 P50 to `570 ms` (`3.05×` vs ARC, `5.98×` vs LRU, `2.07×` vs `store_threshold=2`) and cutting `10,260`-tok single-session TTFT from `174.4 ms` reactive CPU reload down to `117.4 ms` (matching the `117.7 ms` hot GPU floor).
 4. **Ephemeral Write-Amplification Gating**:
-   - Single-turn 1-shot requests are tagged `kestrel_tier="ephemeral"` and (when `gate_ephemeral_offload=True`) assigned `kv_transfer_params["max_offload_tokens"] = 0` — verified on L4 to cut PCIe D2H write volume by **`87.4%`** (`23,132 MiB → 2,905 MiB`) while boosting useful H2D reuse to `6,020 MiB`.
+   - Single-turn 1-shot requests are tagged `kestrel_tier="ephemeral"` and (when `gate_ephemeral_offload=True`) assigned `kv_transfer_params["max_offload_tokens"] = 0` — verified on L4 to cut PCIe D2H write volume by **`87.6%`** (`18,967 MiB → 2,352 MiB`) while delivering `4,701 MiB` useful H2D reuse (`2.00×` reuse/write ratio vs `0.07×` on native ARC).
 
 ---
 

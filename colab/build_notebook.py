@@ -68,7 +68,7 @@ if not os.path.exists("pyproject.toml"):
         subprocess.run(["git", "-C", REPO_DIR, "pull", "--ff-only"], check=False)
     os.chdir(REPO_DIR)
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm", "openai", "httpx", "matplotlib", "fastapi", "uvicorn"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm", "openai", "httpx", "matplotlib", "fastapi", "uvicorn", "pytest", "pytest-asyncio", "jsonschema", "nbformat"])
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
 for p in (os.path.abspath("src"), os.path.abspath(".")):
     if p not in sys.path:
@@ -95,9 +95,11 @@ from benchmarks.run_vllm_benchmark import run_all_vllm_benchmarks
 
 results = run_all_vllm_benchmarks(
     out_dir=Path("results/vllm_gpu"),
-    cpu_offload_gib=3.5,
-    num_agents=10,
-    ephemeral_concurrency=1,
+    cpu_offload_gib=3.0,
+    num_agents=8,
+    max_num_batched_tokens=512,
+    ephemeral_interval_s=2.5,
+    agent_stagger_s=4.5,
 )
 """
         )
