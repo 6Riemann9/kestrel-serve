@@ -128,7 +128,7 @@ class _VLLMServerProcess:
         self.gpu_kv_tokens: int = 0
         self.gpu_kv_gib: float = 0.0
 
-    def start(self, timeout_s: int = 240) -> None:
+    def start(self, timeout_s: int = 480) -> None:
         cmd = [
             "vllm",
             "serve",
@@ -949,6 +949,12 @@ def run_all_vllm_benchmarks(
         f"CPU Offload Pool={cpu_offload_gib} GiB",
         flush=True,
     )
+
+    from huggingface_hub import snapshot_download
+
+    t_dl0 = time.perf_counter()
+    snapshot_download(resolved_model)
+    print(f"[MODEL] {resolved_model} cached locally in {time.perf_counter() - t_dl0:.1f}s", flush=True)
 
     tokenizer = AutoTokenizer.from_pretrained(resolved_model)
     src_path = str((Path(__file__).resolve().parent.parent / "src").resolve())
