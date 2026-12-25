@@ -125,11 +125,25 @@ class PagedSequenceState:
 
 
 @dataclass
+class _GraphHostStage:
+    """One slot in a pinned CPU staging ring preventing async H2D overwrite races."""
+
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    slot_mapping: torch.Tensor
+    block_tables: torch.Tensor
+    context_lens: torch.Tensor
+    copy_event: Any  # torch.cuda.Event
+    in_use: bool = False
+
+
+@dataclass
 class _DecodeGraphBucket:
-    """Captured static-shape CUDA Graph and pinned staging buffers for one decode batch size."""
+    """Captured static-shape CUDA Graph and multi-slot pinned staging ring for one batch size."""
 
     batch_size: int
     max_blocks: int
+    max_context_len: int
     num_splits: int
     graph: Any  # torch.cuda.CUDAGraph
     # GPU static input/output tensors
@@ -139,12 +153,12 @@ class _DecodeGraphBucket:
     block_tables: torch.Tensor
     context_lens: torch.Tensor
     static_logits: torch.Tensor
-    # Pinned CPU staging buffers (zero pageable H2D overhead)
-    host_input_ids: torch.Tensor
-    host_positions: torch.Tensor
-    host_slot_mapping: torch.Tensor
-    host_block_tables: torch.Tensor
-    host_context_lens: torch.Tensor
+    # Strong references to the RoPE tables captured inside the graph (prevents UAF)
+    captured_cos_cache: torch.Tensor
+    captured_sin_cache: torch.Tensor
+    # 4-slot pinned CPU staging ring (eliminates CPU/GPU overwrite race on back-to-back steps)
+    stages: list[_GraphHostStage]
+    stage_idx: int = 0
 
 
 @dataclass
@@ -249,6 +263,7 @@ class KestrelPagedQwenEngine:
         self._decode_graphs: dict[int, _DecodeGraphBucket] = {}
         self._graph_pool: Any | None = None
         self._graph_max_blocks: int = 0
+        self._graph_max_ctx_len: int = 0
         self._graph_num_splits: int = 16
         self._graph_mid_o: torch.Tensor | None = None
         self._graph_mid_lse: torch.Tensor | None = None
@@ -555,6 +570,9 @@ class KestrelPagedQwenEngine:
         """Precompute static RoPE ``(cos, sin)`` table on device for zero-branch CUDA Graph indexing."""
         if min_len <= self._rope_cache_len and self._cos_cache is not None and self._sin_cache is not None:
             return
+        # Reallocating RoPE buffers invalidates device addresses captured inside existing CUDA Graphs
+        if getattr(self, "_decode_graphs", None):
+            self.clear_decode_graphs()
         target_len = max(min_len, self._rope_cache_len * 2, 1024)
         pos = torch.arange(0, target_len, dtype=torch.long, device=self.device).unsqueeze(0)
         dummy_x = torch.empty((1, target_len, self.head_dim), dtype=self.dtype, device=self.device)
@@ -562,6 +580,16 @@ class KestrelPagedQwenEngine:
         self._cos_cache = cos.squeeze(0).unsqueeze(1).contiguous()  # [target_len, 1, head_dim]
         self._sin_cache = sin.squeeze(0).unsqueeze(1).contiguous()
         self._rope_cache_len = target_len
+
+    def clear_decode_graphs(self) -> None:
+        """Release all captured CUDA Graph buckets cleanly."""
+        self._decode_graphs.clear()
+        self._graph_pool = None
+        self._graph_max_blocks = 0
+        self._graph_max_ctx_len = 0
+        self._graph_mid_o = None
+        self._graph_mid_lse = None
+        self._graph_attn_out = None
 
     @property
     def cuda_graphs_enabled(self) -> bool:
@@ -593,12 +621,16 @@ class KestrelPagedQwenEngine:
             self.offloader.num_hbm_blocks,
             (max_context_len + self.block_size - 1) // self.block_size,
         )
-        self._ensure_rope_cache(max_context_len + 64)
+        effective_max_ctx = min(max_context_len, max_blocks * self.block_size)
+        # Pre-allocate generous RoPE cache BEFORE capture so normal long sequences never reallocate it
+        self._ensure_rope_cache(max(effective_max_ctx + 512, 8192))
+        assert self._cos_cache is not None and self._sin_cache is not None
         sizes = sorted({int(b) for b in batch_sizes if b > 0})
         max_b = max(sizes)
 
         # Shared static scratch buffers for zero-allocation Split-KV decode inside CUDA Graphs
         self._graph_max_blocks = max_blocks
+        self._graph_max_ctx_len = effective_max_ctx
         self._graph_num_splits = num_splits
         self._graph_mid_o = torch.empty(
             (max_b, self.num_heads, num_splits, self.head_dim), dtype=torch.float32, device=self.device
@@ -623,11 +655,17 @@ class KestrelPagedQwenEngine:
             s_bt = torch.zeros((bsz, max_blocks), dtype=torch.int32, device=self.device)
             s_ctx = torch.ones((bsz,), dtype=torch.int32, device=self.device)
 
-            h_inp = torch.zeros((bsz,), dtype=torch.long, pin_memory=True)
-            h_pos = torch.zeros((bsz,), dtype=torch.long, pin_memory=True)
-            h_slot = torch.full((bsz,), -1, dtype=torch.int64, pin_memory=True)
-            h_bt = torch.zeros((bsz, max_blocks), dtype=torch.int32, pin_memory=True)
-            h_ctx = torch.ones((bsz,), dtype=torch.int32, pin_memory=True)
+            stages = [
+                _GraphHostStage(
+                    input_ids=torch.zeros((bsz,), dtype=torch.long, pin_memory=True),
+                    positions=torch.zeros((bsz,), dtype=torch.long, pin_memory=True),
+                    slot_mapping=torch.full((bsz,), -1, dtype=torch.int64, pin_memory=True),
+                    block_tables=torch.zeros((bsz, max_blocks), dtype=torch.int32, pin_memory=True),
+                    context_lens=torch.ones((bsz,), dtype=torch.int32, pin_memory=True),
+                    copy_event=torch.cuda.Event(),
+                )
+                for _ in range(4)
+            ]
 
             mid_o_v = self._graph_mid_o[:bsz]
             mid_lse_v = self._graph_mid_lse[:bsz]
@@ -643,7 +681,7 @@ class KestrelPagedQwenEngine:
                         s_bt,
                         s_ctx,
                         is_decode=True,
-                        max_ctx_len=max_context_len,
+                        max_ctx_len=effective_max_ctx,
                         force_num_splits=num_splits,
                         static_mid_o=mid_o_v,
                         static_mid_lse=mid_lse_v,
@@ -660,7 +698,7 @@ class KestrelPagedQwenEngine:
                     s_bt,
                     s_ctx,
                     is_decode=True,
-                    max_ctx_len=max_context_len,
+                    max_ctx_len=effective_max_ctx,
                     force_num_splits=num_splits,
                     static_mid_o=mid_o_v,
                     static_mid_lse=mid_lse_v,
@@ -671,6 +709,7 @@ class KestrelPagedQwenEngine:
             self._decode_graphs[bsz] = _DecodeGraphBucket(
                 batch_size=bsz,
                 max_blocks=max_blocks,
+                max_context_len=effective_max_ctx,
                 num_splits=num_splits,
                 graph=g,
                 input_ids=s_inp,
@@ -679,11 +718,9 @@ class KestrelPagedQwenEngine:
                 block_tables=s_bt,
                 context_lens=s_ctx,
                 static_logits=s_out,
-                host_input_ids=h_inp,
-                host_positions=h_pos,
-                host_slot_mapping=h_slot,
-                host_block_tables=h_bt,
-                host_context_lens=h_ctx,
+                captured_cos_cache=self._cos_cache,
+                captured_sin_cache=self._sin_cache,
+                stages=stages,
             )
 
         torch.cuda.synchronize(self.device)
@@ -1032,9 +1069,13 @@ class KestrelPagedQwenEngine:
         self._ensure_rope_cache(max_ctx + 16)
         actual_bsz = len(seq_ids)
 
-        # Fast-Path: Static CUDA Graph replay via pinned CPU metadata staging!
+        # Fast-Path: Static CUDA Graph replay via 4-slot pinned CPU staging ring!
         bucket = None
-        if self._decode_graphs and max_blks <= self._graph_max_blocks:
+        if (
+            self._decode_graphs
+            and max_blks <= self._graph_max_blocks
+            and max_ctx <= self._graph_max_ctx_len
+        ):
             for b_cap in sorted(self._decode_graphs.keys()):
                 if actual_bsz <= b_cap:
                     bucket = self._decode_graphs[b_cap]
@@ -1042,11 +1083,16 @@ class KestrelPagedQwenEngine:
 
         if bucket is not None:
             b_cap = bucket.batch_size
-            h_inp_np = bucket.host_input_ids.numpy()
-            h_pos_np = bucket.host_positions.numpy()
-            h_slot_np = bucket.host_slot_mapping.numpy()
-            h_ctx_np = bucket.host_context_lens.numpy()
-            h_bt_np = bucket.host_block_tables.numpy()
+            stage = bucket.stages[bucket.stage_idx]
+            bucket.stage_idx = (bucket.stage_idx + 1) % len(bucket.stages)
+            if stage.in_use and not stage.copy_event.query():
+                stage.copy_event.synchronize()
+
+            h_inp_np = stage.input_ids.numpy()
+            h_pos_np = stage.positions.numpy()
+            h_slot_np = stage.slot_mapping.numpy()
+            h_ctx_np = stage.context_lens.numpy()
+            h_bt_np = stage.block_tables.numpy()
 
             for r in range(actual_bsz):
                 h_inp_np[r] = next_token_ids[r]
@@ -1062,11 +1108,14 @@ class KestrelPagedQwenEngine:
                 h_ctx_np[actual_bsz:b_cap] = 1  # Padding rows read valid slot 0 without NaN
                 h_bt_np[actual_bsz:b_cap, 0] = 0
 
-            bucket.input_ids.copy_(bucket.host_input_ids, non_blocking=True)
-            bucket.positions.copy_(bucket.host_positions, non_blocking=True)
-            bucket.slot_mapping.copy_(bucket.host_slot_mapping, non_blocking=True)
-            bucket.block_tables.copy_(bucket.host_block_tables, non_blocking=True)
-            bucket.context_lens.copy_(bucket.host_context_lens, non_blocking=True)
+            cur_stream = torch.cuda.current_stream(self.device)
+            bucket.input_ids.copy_(stage.input_ids, non_blocking=True)
+            bucket.positions.copy_(stage.positions, non_blocking=True)
+            bucket.slot_mapping.copy_(stage.slot_mapping, non_blocking=True)
+            bucket.block_tables.copy_(stage.block_tables, non_blocking=True)
+            bucket.context_lens.copy_(stage.context_lens, non_blocking=True)
+            stage.copy_event.record(cur_stream)
+            stage.in_use = True
 
             with _prof_ctx("kestrel_cuda_graph_decode_replay"):
                 bucket.graph.replay()
