@@ -101,11 +101,33 @@ results = run_all_vllm_benchmarks(out_dir=Path("results/vllm_gpu"), cpu_offload_
         nbf.v4.new_code_cell(
             """# Cell 3: Display verified 4-panel industrial benchmark summary
 import json
+
 from IPython.display import Image, display
 
 display(Image(filename="results/vllm_gpu/vllm_industrial_summary.png"))
 print(json.dumps(results["exp_2_highlights"], indent=2))
 print("\\nReal OpenAI SDK Agent E2E:", json.dumps(results["exp_3_real_openai_agent_e2e"], indent=2))
+"""
+        )
+    )
+
+    cells.append(
+        nbf.v4.new_code_cell(
+            """# Cell 4: Print full verified JSON report (all 4 stacks, official vLLM /metrics & proxy stats)
+import json
+
+print(json.dumps(results, indent=2))
+"""
+        )
+    )
+
+    cells.append(
+        nbf.v4.new_code_cell(
+            """# Cell 5: Optional — inspect KestrelToolAwarePolicy live eviction class behavior locally
+from kestrel.vllm_plugin.cache_policy import KestrelToolAwarePolicy
+
+policy = KestrelToolAwarePolicy(cache_capacity=4)
+print("Initialized out-of-tree vLLM V1 CachePolicy:", type(policy).__name__, "capacity=", policy.cache_capacity)
 """
         )
     )
