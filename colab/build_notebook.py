@@ -29,7 +29,7 @@ def build_notebook(out_path: Path) -> None:
 
 This notebook runs **100% genuine CUDA GPU benchmarks** for **Kestrel** using real HuggingFace `Qwen2.5` weights, **zero-copy Triton PagedAttention kernels** reading/writing directly against `CUDAPagedKVOffloader.hbm_pool` (zero `DynamicCache` duplication!), and real dual-stream `pin_memory()` PCIe DMA:
 
-1. **Experiment A — Triton PagedAttention Verification & Coalesced PCIe DMA Bandwidth**: Verifies `KestrelPagedQwenEngine` matches native HuggingFace `Qwen2ForCausalLM` logits, proves **bit-exact continuation (`max_abs_diff == 0.0`) after offload → HBM slot overwrite → relocation prefetch**, and measures real coalesced D2H/H2D GB/s.
+1. **Experiment A — CUDA Graph Decode, Triton Split-KV Parity, Early-Return D2H Cancel & Coalesced PCIe DMA**: Verifies `KestrelPagedQwenEngine` matches native HuggingFace `Qwen2ForCausalLM` SDPA logits, benchmarks **4K FP16 & B=8 Batched Decode** (HF Native SDPA vs Kestrel Eager Split-KV vs Bucketed `torch.cuda.CUDAGraph` + effective HBM GB/s), proves **bit-exact continuation (`max_abs_diff == 0.0`)** after both relocated offload and mid-flight D2H early-return cancel, and measures real coalesced D2H/H2D GB/s.
 2. **Experiment B — Multi-Session Concurrency Anti-OOM (12× 2K-tok Agents) & Resume TTFT Sweep (`512–4096` tok)**: Demonstrates `PIN_ALL` hitting real HBM pool OOM at 4 concurrent sessions while Kestrel finishes all 12 sessions with **0 OOM** and slashes Resume TTFT vs `Evict + Recompute` and `Reactive H2D Reload`.
 3. **Experiment C — Genuine `torch.profiler` Dual-Stream Overlap Capture**: Captures real CUDA kernels (`Compute Stream`) running concurrently with async `D2H` & `H2D` PCIe transfers (`d2h_stream` / `h2d_stream`), exports a Perfetto/Chrome Trace JSON, and renders a verified multi-stream GPU timeline PNG directly from the real profiler events.
 4. **Experiment D — Real `Qwen2.5` Jump-Forward Wall-Clock Speedup & 152K `HFTokenizerAdapter` Cache Benchmark**: Benchmarks real GPU wall-clock speedup on 100% schema-validated JSON tool calls plus cold/warm disk-cached tokenizer startup.
@@ -121,7 +121,7 @@ from IPython.display import Image, display
 print("=== Real torch.profiler Sustained 3-Stream CUDA Overlap ===")
 display(Image(filename="results/gpu/cuda_dual_stream_timeline.png"))
 
-print("\\n=== Real GPU Resume TTFT vs Native HF SDPA, Async 12-Session Concurrency, and GPU-Mask Jump-Forward ===")
+print("\\n=== Real GPU 4-Panel Summary: CUDA Graph Decode, Resume TTFT vs Native SDPA, 12x Async Concurrency & Jump-Forward ===")
 display(Image(filename="results/gpu/gpu_benchmark_summary.png"))
 """
         )

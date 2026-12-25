@@ -326,7 +326,7 @@ def render_cuda_timeline_from_trace(
 
 
 def plot_gpu_benchmark_summary(results: dict[str, Any], out_png: Path) -> None:
-    """Render 3-panel de-inflated real GPU chart: Resume TTFT vs Native SDPA, Async 12-Session Concurrency, GPU-Mask Jump-Forward."""
+    """Render 2x2 de-inflated real GPU summary: CUDA Graph Decode, Resume TTFT, 12x Async Concurrency, Jump-Forward."""
     plt.rcParams.update(
         {
             "figure.facecolor": "#0d1117",
@@ -340,46 +340,97 @@ def plot_gpu_benchmark_summary(results: dict[str, Any], out_png: Path) -> None:
             "grid.linestyle": "--",
         }
     )
-    fig, axes = plt.subplots(1, 3, figsize=(17.2, 4.9), dpi=180)
+    fig, axes_grid = plt.subplots(2, 2, figsize=(15.8, 9.6), dpi=180)
+    ax_a, ax_b = axes_grid[0]
+    ax_c, ax_d = axes_grid[1]
     gpu_short = results["gpu_name"]
     model_short = results["model_id"].split("/")[-1]
 
-    # Panel A: Resume TTFT vs Native HF SDPA Baseline
-    ax = axes[0]
+    # Panel A: 4K FP16 Decode Latency & Roofline (HF Native SDPA vs Kestrel Eager vs Kestrel CUDA Graph)
+    kp = results["exp_a_paged_and_pcie"]["kernel_parity_4096"]
+    b8 = results["exp_a_paged_and_pcie"].get("batched_decode_b8_768", {})
+    dec_labels = [
+        "HF Native SDPA\n(4K, B=1)",
+        "Kestrel Eager\nSplit-KV (4K, B=1)",
+        "Kestrel CUDA Graph\nSplit-KV (4K, B=1)",
+    ]
+    dec_vals = [
+        kp["hf_native_decode_4k_ms"],
+        kp["kestrel_splitk_decode_4k_ms"],
+        kp.get("kestrel_cuda_graph_decode_4k_ms", kp["kestrel_splitk_decode_4k_ms"]),
+    ]
+    dec_colors = ["#64748b", "#a855f7", "#10b981"]
+    bars_a = ax_a.bar(range(3), dec_vals, color=dec_colors, width=0.52)
+    ax_a.set_xticks(range(3))
+    ax_a.set_xticklabels(dec_labels, fontsize=8.8)
+    ax_a.set_ylabel("Per-Step Decode Latency (ms) — Lower is Better")
+    top_a = max(dec_vals) * 1.32 if max(dec_vals) > 0 else 50.0
+    ax_a.set_ylim(0, top_a)
+    b8_sub = (
+        f" · B=8 Batched: {b8['eager_step_ms']:.1f}→{b8['cuda_graph_step_ms']:.1f} ms ({b8['cuda_graph_tps']:.0f} tok/s)"
+        if b8
+        else ""
+    )
+    ax_a.set_title(
+        f"A. 4K FP16 Decode vs Native HF SDPA (10-Step Mean)\n"
+        f"CUDA Graph Effective HBM BW: {kp.get('cuda_graph_hbm_bw_gbps', 0):.1f} GB/s{b8_sub}",
+        fontsize=10.3,
+    )
+    ax_a.grid(axis="y", alpha=0.6)
+    dec_tags = [
+        f"{dec_vals[0]:.1f} ms\n({kp.get('hf_native_hbm_bw_gbps', 0):.0f} GB/s)",
+        f"{dec_vals[1]:.1f} ms\n(Eager Python)",
+        f"{dec_vals[2]:.1f} ms\n({kp.get('cuda_graph_speedup_vs_hf', 1.0):.2f}× vs HF · {kp.get('cuda_graph_speedup_vs_eager', 1.0):.2f}× vs Eager)",
+    ]
+    for bar, tag, col in zip(bars_a, dec_tags, ["#cbd5e1", "#d8b4fe", "#34d399"]):
+        ax_a.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + top_a * 0.025,
+            tag,
+            ha="center",
+            va="bottom",
+            fontsize=8.3,
+            color=col,
+            fontweight="bold",
+        )
+
+    # Panel B: Resume TTFT vs Native HF SDPA Baseline
     kv_rows = results["exp_b_resume_ttft"]
     ctxs = [r["ctx_len"] for r in kv_rows]
     x = np.arange(len(ctxs))
     w = 0.25
-    ax.bar(
+    ax_b.bar(
         x - w,
         [r["hf_sdpa_evict_ttft_ms"] for r in kv_rows],
         w,
         color="#f43f5e",
         label="HF Native SDPA (Evict)",
     )
-    ax.bar(
+    ax_b.bar(
         x,
         [r["reactive_reload_ttft_ms"] for r in kv_rows],
         w,
         color="#a855f7",
         label="Reactive H2D Reload",
     )
-    ax.bar(
+    ax_b.bar(
         x + w,
         [r["kestrel_prefetch_ttft_ms"] for r in kv_rows],
         w,
         color="#10b981",
         label="Kestrel Predictive Prefetch",
     )
-    ax.set_xticks(x)
-    ax.set_xticklabels([f"{c} tok" for c in ctxs], fontsize=9)
-    ax.set_ylabel("Real GPU Resume TTFT (ms)")
-    ax.set_title(f"A. Tool-Return Resume TTFT vs Native HF SDPA\n({model_short} on {gpu_short})")
-    ax.grid(axis="y", alpha=0.6)
-    ax.legend(fontsize=7.8, facecolor="#0d1117", edgecolor="#30363d")
+    ax_b.set_xticks(x)
+    ax_b.set_xticklabels([f"{c} tok" for c in ctxs], fontsize=9)
+    ax_b.set_ylabel("Real GPU Resume TTFT (ms)")
+    ax_b.set_title(
+        f"B. Tool-Return Resume TTFT vs Native HF SDPA\n({model_short} on {gpu_short} · 4K: {kv_rows[-1]['speedup_prefetch_vs_hf_sdpa']:.1f}× vs HF SDPA)",
+        fontsize=10.3,
+    )
+    ax_b.grid(axis="y", alpha=0.6)
+    ax_b.legend(fontsize=8.2, facecolor="#0d1117", edgecolor="#30363d")
 
-    # Panel B: True Async Dynamic 12-Session Concurrency (Constrained 224 MB KV Budget)
-    ax = axes[1]
+    # Panel C: True Async Dynamic 12-Session Concurrency (Constrained 224 MB KV Budget)
     conc = results["exp_b_async_concurrency"]
     labels = ["PIN_ALL\n(OOM Cap)", "EVICT\n(Recompute)", "LRU Offload\n(Reactive)", "Kestrel\n(Lease+PF+Radix)"]
     p95_vals = [
@@ -389,17 +440,18 @@ def plot_gpu_benchmark_summary(results: dict[str, Any], out_png: Path) -> None:
         conc["kestrel"]["resume_ttft_p95_ms"],
     ]
     colors = ["#f43f5e", "#f59e0b", "#a855f7", "#10b981"]
-    bars = ax.bar(range(4), p95_vals, color=colors, width=0.56)
-    ax.set_xticks(range(4))
-    ax.set_xticklabels(labels, fontsize=8.3)
-    ax.set_ylabel("P95 Resume TTFT (ms) — Lower is Better")
+    bars = ax_c.bar(range(4), p95_vals, color=colors, width=0.56)
+    ax_c.set_xticks(range(4))
+    ax_c.set_xticklabels(labels, fontsize=8.6)
+    ax_c.set_ylabel("P95 Resume TTFT (ms) — Lower is Better")
     top_y = max(p95_vals) * 1.28 if max(p95_vals) > 0 else 100.0
-    ax.set_ylim(0, top_y)
-    ax.set_title(
-        f"B. {conc['target_concurrency']}x Async 2K Agents (224 MB KV Budget)\n"
-        f"Log-Normal Tool RTT · Real decode_batch (max B={conc['kestrel']['max_decode_batch_size']})"
+    ax_c.set_ylim(0, top_y)
+    ax_c.set_title(
+        f"C. {conc['target_concurrency']}× Async 2K Agents (224 MB KV Budget)\n"
+        f"Log-Normal Tool RTT · CUDA Graph decode_batch (max B={conc['kestrel']['max_decode_batch_size']})",
+        fontsize=10.3,
     )
-    ax.grid(axis="y", alpha=0.6)
+    ax_c.grid(axis="y", alpha=0.6)
     tags = [
         f"OOM @{conc['pin_all_max_concurrent_before_oom']}/{conc['target_concurrency']}",
         f"{p95_vals[1]:.0f} ms\n(12/12)",
@@ -408,60 +460,63 @@ def plot_gpu_benchmark_summary(results: dict[str, Any], out_png: Path) -> None:
     ]
     for bar, tag in zip(bars, tags):
         y_pos = max(bar.get_height(), top_y * 0.08) + top_y * 0.025
-        ax.text(
+        ax_c.text(
             bar.get_x() + bar.get_width() / 2,
             y_pos,
             tag,
             ha="center",
             va="bottom",
-            fontsize=8.0,
+            fontsize=8.2,
             fontweight="bold",
         )
 
-    # Panel C: De-Inflated GPU-Mask Jump-Forward Wall-Clock
-    ax = axes[2]
+    # Panel D: De-Inflated GPU-Mask Jump-Forward Wall-Clock (with CUDA Graph Decode)
     jf_rows = results["exp_d_jump_forward"]
     s_names = [r["schema"] for r in jf_rows]
     x2 = np.arange(len(s_names))
-    ax.bar(
+    ax_d.bar(
         x2 - 0.18,
         [r["std_wall_ms"] for r in jf_rows],
         0.34,
         color="#64748b",
-        label="Standard FSM (GPU Mask)",
+        label="Standard FSM (GPU Mask + CUDA Graph)",
     )
-    b2 = ax.bar(
+    b2 = ax_d.bar(
         x2 + 0.18,
         [r["jf_wall_ms"] for r in jf_rows],
         0.34,
         color="#10b981",
-        label="Kestrel Jump-Forward (GPU Mask)",
+        label="Kestrel Jump-Forward (GPU Mask + CUDA Graph)",
     )
-    ax.set_xticks(x2)
-    ax.set_xticklabels(s_names, fontsize=9)
-    ax.set_ylabel("Real GPU Wall-Clock Time (ms)")
-    ax.set_title(f"C. Real {model_short} Jump-Forward (GPU Mask)\n(Zero CPU Logit Copy · 100% Schema Valid)")
-    ax.grid(axis="y", alpha=0.6)
-    ax.legend(fontsize=7.8, facecolor="#0d1117", edgecolor="#30363d")
-    max_w = max(x["std_wall_ms"] for x in jf_rows)
-    ax.set_ylim(0, max_w * 1.24)
+    ax_d.set_xticks(x2)
+    ax_d.set_xticklabels(s_names, fontsize=9)
+    ax_d.set_ylabel("Real GPU Wall-Clock Time (ms)")
+    ax_d.set_title(
+        f"D. Real {model_short} Jump-Forward (GPU Mask + CUDA Graph)\n"
+        f"(Zero CPU Logit Copy · 100% Schema Valid)",
+        fontsize=10.3,
+    )
+    ax_d.grid(axis="y", alpha=0.6)
+    ax_d.legend(fontsize=8.0, facecolor="#0d1117", edgecolor="#30363d")
+    max_w = max(r["std_wall_ms"] for r in jf_rows)
+    ax_d.set_ylim(0, max_w * 1.26)
     for r, bar in zip(jf_rows, b2):
-        ax.text(
+        ax_d.text(
             bar.get_x() + bar.get_width() / 2,
             bar.get_height() + max_w * 0.025,
             f"{r['wall_speedup']:.2f}×\n({r['std_ms_per_call']:.1f}ms/step)",
             ha="center",
             va="bottom",
-            fontsize=8.2,
+            fontsize=8.4,
             color="#34d399",
             fontweight="bold",
         )
 
     fig.suptitle(
         f"Kestrel Real GPU Benchmarks vs Native HF SDPA — {model_short} on {gpu_short}",
-        fontsize=12.8,
+        fontsize=13.2,
         fontweight="bold",
-        y=1.02,
+        y=1.01,
     )
     fig.tight_layout()
     fig.savefig(out_png, bbox_inches="tight")
@@ -521,6 +576,8 @@ async def _run_async_concurrency_policy(
 
     resume_ttfts_ms: list[float] = []
     decision_counts: dict[str, int] = {a.value: 0 for a in LeaseAction}
+    prefix_hits_before = engine.prefix_cache_hits_blocks
+    cg_replays_before = engine.cuda_graph_replays
     t_wall0 = time.perf_counter()
 
     async def _agent_session(idx: int) -> None:
@@ -658,7 +715,8 @@ async def _run_async_concurrency_policy(
         "resume_ttft_p95_ms": round(float(np.percentile(arr, 95)), 2),
         "max_decode_batch_size": rt.max_decode_batch_size,
         "total_decode_batches": rt.total_decode_batches,
-        "prefix_cache_hits_blocks": engine.prefix_cache_hits_blocks,
+        "cuda_graph_replays": engine.cuda_graph_replays - cg_replays_before,
+        "prefix_cache_hits_blocks": engine.prefix_cache_hits_blocks - prefix_hits_before,
         "early_offload_cancels": rt.early_offload_cancels,
         "async_offloads_reclaimed_blocks": rt.async_offloads_reclaimed,
         "lease_decisions": decision_counts,
@@ -771,15 +829,17 @@ def run_all_gpu_benchmarks(
     hf_max_diff = float((hf_ref.float() - paged_direct.float()).abs().max().item())
     reloc_bit_diff = float((paged_direct - paged_reloc).abs().max().item())
 
-    # 2) Direct Kernel Parity Benchmark: Native HF SDPA vs Kestrel PagedQwen (4096 prefill + decode)
+    # 2) Direct Kernel Parity Benchmark: Native HF SDPA vs Kestrel Eager Split-KV vs Kestrel CUDA Graph
+    # Measure 10-step steady-state decode mean for BOTH HF Native SDPA and Kestrel (zero single-step jitter)
+    DECODE_ITERS = 10
     p4k_ids = all_ids[:4096]
     p4k_t = torch.tensor([p4k_ids], dtype=torch.long, device="cuda")
-    dec_tok_t = torch.tensor([[tool_delta_ids[0]]], dtype=torch.long, device="cuda")
+    dec_toks = [tool_delta_ids[i % len(tool_delta_ids)] for i in range(DECODE_ITERS)]
     with torch.no_grad():
         # Warmup both
         _ = hf_model(input_ids=p4k_t, use_cache=True)
         engine.prefill_sequence("w4k", p4k_ids, use_prefix_cache=False)
-        _ = engine.decode_step("w4k", tool_delta_ids[0])
+        _ = engine.decode_step("w4k", dec_toks[0])
         engine.release_sequence("w4k", keep_prefix_cache=False)
         torch.cuda.synchronize()
 
@@ -788,24 +848,129 @@ def run_all_gpu_benchmarks(
         torch.cuda.synchronize()
         hf_prefill_4k_ms = (time.perf_counter() - t0) * 1000.0
 
+        pkv = hf_out.past_key_values
         t0 = time.perf_counter()
-        _ = hf_model(input_ids=dec_tok_t, past_key_values=hf_out.past_key_values, use_cache=True)
+        for tid in dec_toks:
+            step_t = torch.tensor([[tid]], dtype=torch.long, device="cuda")
+            hf_step = hf_model(input_ids=step_t, past_key_values=pkv, use_cache=True)
+            pkv = hf_step.past_key_values
         torch.cuda.synchronize()
-        hf_decode_4k_ms = (time.perf_counter() - t0) * 1000.0
-        del hf_out
+        hf_decode_4k_ms = ((time.perf_counter() - t0) * 1000.0) / DECODE_ITERS
+        del hf_out, hf_step, pkv
 
         t0 = time.perf_counter()
-        engine.prefill_sequence("k4k", p4k_ids, use_prefix_cache=False)
+        engine.prefill_sequence("k4k-eager", p4k_ids, use_prefix_cache=False)
         torch.cuda.synchronize()
         kestrel_prefill_4k_ms = (time.perf_counter() - t0) * 1000.0
 
+        # Eager Split-KV decode (10-step mean) + capture step-0 reference logits for CUDA Graph parity check
         t0 = time.perf_counter()
-        _ = engine.decode_step("k4k", tool_delta_ids[0])
+        eager_step0_logits = engine.decode_step("k4k-eager", dec_toks[0])[0].clone()
+        for tid in dec_toks[1:]:
+            _ = engine.decode_step("k4k-eager", tid)
         torch.cuda.synchronize()
-        kestrel_decode_4k_ms = (time.perf_counter() - t0) * 1000.0
-        engine.release_sequence("k4k", keep_prefix_cache=False)
+        kestrel_decode_4k_ms = ((time.perf_counter() - t0) * 1000.0) / DECODE_ITERS
+        engine.release_sequence("k4k-eager", keep_prefix_cache=False)
 
-    # 3) Physical Radix Prefix Cache Hit Speedup (1024-tok shared system prompt + 64-tok user query)
+        # Batched Decode (B=8, L=768 -> 8*49 = 392 < 512 blocks) Eager baseline BEFORE graph capture
+        b8_sids = [f"b8-eager-{i}" for i in range(8)]
+        for i, sid in enumerate(b8_sids):
+            engine.prefill_sequence(sid, all_ids[i * 64 : i * 64 + 768], use_prefix_cache=False)
+        _ = engine.decode_batch(b8_sids, [dec_toks[0]] * 8)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for tid in dec_toks:
+            _ = engine.decode_batch(b8_sids, [tid] * 8)
+        torch.cuda.synchronize()
+        b8_eager_step_ms = ((time.perf_counter() - t0) * 1000.0) / DECODE_ITERS
+        for sid in b8_sids:
+            engine.release_sequence(sid, keep_prefix_cache=False)
+
+        # Capture static-shape bucketed CUDA Graphs (max_context_len=4224 covers 4096 + tool_delta + decode!)
+        captured_buckets = engine.capture_decode_graphs(
+            batch_sizes=(1, 2, 4, 8, 12, 16), max_context_len=4224, num_splits=16
+        )
+
+        # CUDA Graph 4K decode (10-step mean) + numerical equivalence check vs Eager Split-KV
+        engine.prefill_sequence("k4k-cg", p4k_ids, use_prefix_cache=False)
+        cg_step0_logits = engine.decode_step("k4k-cg", dec_toks[0])[0].clone()
+        torch.cuda.synchronize()
+        cg_vs_eager_max_diff = float(
+            (eager_step0_logits.float() - cg_step0_logits.float()).abs().max().item()
+        )
+        engine.release_sequence("k4k-cg", keep_prefix_cache=False)
+        assert cg_vs_eager_max_diff < 1e-2, f"CUDA Graph vs Eager logit diff too large: {cg_vs_eager_max_diff}"
+
+        engine.prefill_sequence("k4k-cg-bench", p4k_ids, use_prefix_cache=False)
+        torch.cuda.synchronize()
+        cg_replays_before = engine.cuda_graph_replays
+        t0 = time.perf_counter()
+        for tid in dec_toks:
+            _ = engine.decode_step("k4k-cg-bench", tid)
+        torch.cuda.synchronize()
+        kestrel_cg_decode_4k_ms = ((time.perf_counter() - t0) * 1000.0) / DECODE_ITERS
+        cg_replays_used = engine.cuda_graph_replays - cg_replays_before
+        assert cg_replays_used == DECODE_ITERS, f"Expected {DECODE_ITERS} CUDA Graph replays, got {cg_replays_used}"
+        engine.release_sequence("k4k-cg-bench", keep_prefix_cache=False)
+
+        # Batched Decode (B=8, L=768) with CUDA Graph bucket=8
+        b8_cg_sids = [f"b8-cg-{i}" for i in range(8)]
+        for i, sid in enumerate(b8_cg_sids):
+            engine.prefill_sequence(sid, all_ids[i * 64 : i * 64 + 768], use_prefix_cache=False)
+        _ = engine.decode_batch(b8_cg_sids, [dec_toks[0]] * 8)
+        torch.cuda.synchronize()
+        cg_b8_before = engine.cuda_graph_replays
+        t0 = time.perf_counter()
+        for tid in dec_toks:
+            _ = engine.decode_batch(b8_cg_sids, [tid] * 8)
+        torch.cuda.synchronize()
+        b8_cg_step_ms = ((time.perf_counter() - t0) * 1000.0) / DECODE_ITERS
+        assert engine.cuda_graph_replays - cg_b8_before == DECODE_ITERS
+        for sid in b8_cg_sids:
+            engine.release_sequence(sid, keep_prefix_cache=False)
+
+    # Effective HBM memory-bandwidth math (weights + 4K KV read per decode step)
+    model_weight_bytes = sum(p.numel() * p.element_size() for p in hf_model.parameters())
+    kv_read_bytes_4k = 4096 * engine.num_layers * 2 * engine.num_kv_heads * engine.head_dim * 2
+    decode_bytes_4k = model_weight_bytes + kv_read_bytes_4k
+    hf_hbm_bw_gbps = (decode_bytes_4k / (hf_decode_4k_ms / 1000.0)) / 1e9
+    cg_hbm_bw_gbps = (decode_bytes_4k / (kestrel_cg_decode_4k_ms / 1000.0)) / 1e9
+
+    # 3) Real CUDA Hardware Early-Return In-Flight D2H Cancel Verification (4096 tok = 112 MB ~ 9.5ms D2H)
+    engine.prefill_sequence("cancel-ref", p4k_ids, use_prefix_cache=False)
+    cancel_ref_logits = engine.append_and_prefill("cancel-ref", tool_delta_ids)[0].clone()
+    engine.release_sequence("cancel-ref", keep_prefix_cache=False)
+
+    engine.prefill_sequence("cancel-live", p4k_ids, use_prefix_cache=False)
+    torch.cuda.synchronize()
+    cancel_tid = engine.offload_sequence_async("cancel-live", keep_shared_prefix=False)
+    in_flight_tr = engine.offloader._in_flight_batches.get(cancel_tid)
+    d2h_was_in_flight = bool(
+        in_flight_tr is not None
+        and in_flight_tr.cuda_event is not None
+        and not in_flight_tr.cuda_event.query()
+    )
+    t_can0 = time.perf_counter()
+    cancel_ok = engine.cancel_offload_and_resume("cancel-live")
+    orphans_queued = len(engine._orphaned_d2h)
+    cancel_live_logits = engine.append_and_prefill("cancel-live", tool_delta_ids)[0].clone()
+    torch.cuda.synchronize()
+    cancel_resume_ms = (time.perf_counter() - t_can0) * 1000.0
+    cancel_bit_diff = float((cancel_ref_logits - cancel_live_logits).abs().max().item())
+    engine.release_sequence("cancel-live", keep_prefix_cache=False)
+    # Wait briefly for orphaned D2H to finish on d2h_stream and verify 100% slot reclamation!
+    deadline = time.perf_counter() + 1.0
+    while engine._orphaned_d2h and time.perf_counter() < deadline:
+        engine.poll_background_transfers()
+        if engine._orphaned_d2h:
+            time.sleep(0.002)
+    orphans_remaining = len(engine._orphaned_d2h)
+    engine.verify_slot_invariants()
+    assert cancel_ok and cancel_bit_diff == 0.0 and orphans_remaining == 0, (
+        f"Early-return cancel check failed: ok={cancel_ok}, diff={cancel_bit_diff}, rem={orphans_remaining}"
+    )
+
+    # 4) Physical Radix Prefix Cache Hit Speedup (1024-tok shared system prompt + 64-tok user query)
     # Warm up Split-KV incremental prefill Triton JIT before timing so we measure steady-state GPU time!
     shared_1k = all_ids[:1024]
     q_a = shared_1k + all_ids[2000:2064]
@@ -839,6 +1004,11 @@ def run_all_gpu_benchmarks(
         "hf_fp16_max_abs_logit_diff": round(hf_max_diff, 5),
         "relocated_offload_bit_diff": reloc_bit_diff,
         "relocated_bit_exact": reloc_bit_diff == 0.0,
+        "cuda_graph_capture": {
+            "captured_batch_sizes": captured_buckets,
+            "capture_ms": engine.cuda_graph_capture_ms,
+            "vs_eager_max_abs_logit_diff": round(cg_vs_eager_max_diff, 6),
+        },
         "kernel_parity_4096": {
             "hf_native_sdpa_prefill_ms": round(hf_prefill_4k_ms, 2),
             "hf_native_sdpa_prefill_tps": round(4096.0 / (hf_prefill_4k_ms / 1000.0), 1),
@@ -846,6 +1016,33 @@ def run_all_gpu_benchmarks(
             "kestrel_prefill_tps": round(4096.0 / (kestrel_prefill_4k_ms / 1000.0), 1),
             "hf_native_decode_4k_ms": round(hf_decode_4k_ms, 2),
             "kestrel_splitk_decode_4k_ms": round(kestrel_decode_4k_ms, 2),
+            "kestrel_cuda_graph_decode_4k_ms": round(kestrel_cg_decode_4k_ms, 2),
+            "cuda_graph_speedup_vs_hf": round(hf_decode_4k_ms / max(kestrel_cg_decode_4k_ms, 0.1), 2),
+            "cuda_graph_speedup_vs_eager": round(
+                kestrel_decode_4k_ms / max(kestrel_cg_decode_4k_ms, 0.1), 2
+            ),
+            "decode_bytes_4k_gb": round(decode_bytes_4k / 1e9, 3),
+            "hf_native_hbm_bw_gbps": round(hf_hbm_bw_gbps, 1),
+            "cuda_graph_hbm_bw_gbps": round(cg_hbm_bw_gbps, 1),
+        },
+        "batched_decode_b8_768": {
+            "batch_size": 8,
+            "ctx_len": 768,
+            "eager_step_ms": round(b8_eager_step_ms, 2),
+            "cuda_graph_step_ms": round(b8_cg_step_ms, 2),
+            "eager_tps": round(8.0 / (b8_eager_step_ms / 1000.0), 1),
+            "cuda_graph_tps": round(8.0 / (b8_cg_step_ms / 1000.0), 1),
+            "speedup": round(b8_eager_step_ms / max(b8_cg_step_ms, 0.1), 2),
+        },
+        "early_return_d2h_cancel": {
+            "ctx_len": 4096,
+            "d2h_was_in_flight": d2h_was_in_flight,
+            "cancelled": cancel_ok,
+            "orphaned_d2h_queued": orphans_queued,
+            "orphaned_d2h_remaining_after_poll": orphans_remaining,
+            "cancel_resume_ms": round(cancel_resume_ms, 2),
+            "bit_diff": cancel_bit_diff,
+            "bit_exact": cancel_bit_diff == 0.0,
         },
         "radix_prefix_cache_1024": {
             "cold_prefill_ms": round(cold_1k_ms, 2),
@@ -856,8 +1053,16 @@ def run_all_gpu_benchmarks(
     }
     print(
         f"[Exp A] 4K Prefill: HF Native SDPA={hf_prefill_4k_ms:.1f}ms ({exp_a['kernel_parity_4096']['hf_native_sdpa_prefill_tps']} tok/s) "
-        f"vs Kestrel={kestrel_prefill_4k_ms:.1f}ms ({exp_a['kernel_parity_4096']['kestrel_prefill_tps']} tok/s) | "
-        f"4K Decode: HF={hf_decode_4k_ms:.1f}ms vs Kestrel Split-KV={kestrel_decode_4k_ms:.1f}ms | "
+        f"vs Kestrel={kestrel_prefill_4k_ms:.1f}ms ({exp_a['kernel_parity_4096']['kestrel_prefill_tps']} tok/s)\n"
+        f"[Exp A] 4K Decode (10-step mean): HF Native={hf_decode_4k_ms:.1f}ms ({hf_hbm_bw_gbps:.0f} GB/s) | "
+        f"Kestrel Eager={kestrel_decode_4k_ms:.1f}ms | "
+        f"Kestrel CUDA Graph={kestrel_cg_decode_4k_ms:.1f}ms ({cg_hbm_bw_gbps:.0f} GB/s, "
+        f"{exp_a['kernel_parity_4096']['cuda_graph_speedup_vs_hf']}x vs HF, "
+        f"{exp_a['kernel_parity_4096']['cuda_graph_speedup_vs_eager']}x vs Eager, diff={cg_vs_eager_max_diff:.5f})\n"
+        f"[Exp A] Batched Decode B=8 (L=768): Eager={b8_eager_step_ms:.1f}ms ({exp_a['batched_decode_b8_768']['eager_tps']} tok/s) -> "
+        f"CUDA Graph={b8_cg_step_ms:.1f}ms ({exp_a['batched_decode_b8_768']['cuda_graph_tps']} tok/s, {exp_a['batched_decode_b8_768']['speedup']}x)\n"
+        f"[Exp A] Early-Return D2H Cancel (4K/112MB): in_flight={d2h_was_in_flight}, cancelled={cancel_ok}, "
+        f"resume={cancel_resume_ms:.1f}ms, bit_diff={cancel_bit_diff}, orphans_left={orphans_remaining} | "
         f"Radix 1K hit: {cold_1k_ms:.1f}ms -> {warm_radix_1k_ms:.1f}ms ({exp_a['radix_prefix_cache_1024']['speedup']}x)"
     )
 
@@ -1203,13 +1408,18 @@ def run_all_gpu_benchmarks(
         )
         engine.release_sequence("jf-warm", keep_prefix_cache=False)
 
+        cg_std_0 = engine.cuda_graph_replays
         std = engine.generate_constrained(
             "jf-std", p_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=False, decoder=dec, use_prefix_cache=False
         )
+        std_cg_replays = engine.cuda_graph_replays - cg_std_0
         engine.release_sequence("jf-std", keep_prefix_cache=False)
+
+        cg_jf_0 = engine.cuda_graph_replays
         jf = engine.generate_constrained(
             "jf-opt", p_ids, adapter, schema, max_new_tokens=64, enable_jump_forward=True, decoder=dec, use_prefix_cache=False
         )
+        jf_cg_replays = engine.cuda_graph_replays - cg_jf_0
         engine.release_sequence("jf-opt", keep_prefix_cache=False)
 
         jsonschema.validate(instance=json.loads(std.output_text), schema=schema)
@@ -1221,6 +1431,8 @@ def run_all_gpu_benchmarks(
                 "schema": name,
                 "std_calls": std.model_forward_calls,
                 "jf_calls": jf.model_forward_calls,
+                "std_cuda_graph_replays": std_cg_replays,
+                "jf_cuda_graph_replays": jf_cg_replays,
                 "call_reduction_pct": round(call_red, 1),
                 "std_wall_ms": std.wall_ms,
                 "jf_wall_ms": jf.wall_ms,
@@ -1231,8 +1443,8 @@ def run_all_gpu_benchmarks(
             }
         )
         print(
-            f"[Exp D GPU-Mask] {name}: Std={std.model_forward_calls} calls ({std.wall_ms:.1f}ms, {jf_gpu_rows[-1]['std_ms_per_call']}ms/call) -> "
-            f"JF={jf.model_forward_calls} calls ({jf.wall_ms:.1f}ms) | Wall {wall_speedup:.2f}x | Valid JSON!"
+            f"[Exp D GPU-Mask+CG] {name}: Std={std.model_forward_calls} calls ({std.wall_ms:.1f}ms, {jf_gpu_rows[-1]['std_ms_per_call']}ms/call, cg={std_cg_replays}) -> "
+            f"JF={jf.model_forward_calls} calls ({jf.wall_ms:.1f}ms, cg={jf_cg_replays}) | Wall {wall_speedup:.2f}x | Valid JSON!"
         )
 
     save_hardware_profile(cal_profile, out_dir / "gpu_calibrated_profile.json")
