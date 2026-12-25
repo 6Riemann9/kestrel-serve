@@ -105,6 +105,117 @@ class ResumeOutcome:
     decision_action: LeaseAction
 
 
+def _marginal_hbm_cost(cfg: LeasePolicyConfig, rho: float) -> float:
+    """Smoothly increasing HBM opportunity cost as utilization crosses watermarks."""
+    if rho <= cfg.hbm_low_watermark:
+        return cfg.hbm_opp_cost_base_ms_per_gb_s * (
+            0.25 + 0.75 * (rho / max(cfg.hbm_low_watermark, 0.01))
+        )
+    if rho <= cfg.hbm_high_watermark:
+        frac = (rho - cfg.hbm_low_watermark) / max(
+            cfg.hbm_high_watermark - cfg.hbm_low_watermark, 0.01
+        )
+        return cfg.hbm_opp_cost_base_ms_per_gb_s + frac * (cfg.hbm_opp_cost_pressure_gain * 0.45)
+    excess = (rho - cfg.hbm_high_watermark) / max(1.0 - cfg.hbm_high_watermark, 0.01)
+    return cfg.hbm_opp_cost_base_ms_per_gb_s + cfg.hbm_opp_cost_pressure_gain * (
+        0.45 + 0.55 * (1.0 + excess) ** 2
+    )
+
+
+def evaluate_lease_costs(
+    *,
+    hardware: HardwareProfile,
+    config: LeasePolicyConfig,
+    latency: ToolLatencyEstimator,
+    tool_name: str,
+    private_blocks: int,
+    total_context_tokens: int,
+    hbm_pressure: float,
+    block_size: int,
+    hbm_capacity: int,
+    host_capacity: int,
+) -> tuple[LeaseAction, float, float, float, float, float, float, float | None]:
+    """Single-source-of-truth 3-way KV lease cost evaluator shared by GPU runtime and simulator.
+
+    Returns:
+        ``(action, j_pin, j_offload, j_evict, expected_rtt_ms, dma_ms, recompute_ms, trigger_offset_ms)``
+    """
+    cfg = config
+    st = latency.stats(tool_name)
+    expected_rtt_ms = st.mean_ms
+    private_tokens = private_blocks * block_size
+
+    dma_ms = hardware.dma_ms(private_tokens)
+    recompute_ms = hardware.prefill_ms(private_tokens, total_context_tokens)
+
+    # 1. PIN cost: HBM capacity-share opportunity cost (scale-invariant across pool sizes & models).
+    hbm_share = private_blocks / max(hbm_capacity, 1)
+    lam_hbm = _marginal_hbm_cost(cfg, hbm_pressure)
+    j_pin = lam_hbm * hbm_share * (expected_rtt_ms / 1000.0)
+
+    # 2. OFFLOAD cost: exposed reload stall + PCIe overhead + cheap Host DRAM occupancy
+    use_prefetch = cfg.mode == LeasePolicyMode.KESTREL and cfg.enable_predictive_prefetch
+    if use_prefetch:
+        q_rtt = latency.quantile(tool_name, cfg.prefetch_quantile)
+        trigger_offset_ms = max(dma_ms, q_rtt - dma_ms)
+        t_exposed = latency.expected_exposed_reload_ms(tool_name, dma_ms, trigger_offset_ms)
+    else:
+        trigger_offset_ms = None
+        t_exposed = dma_ms
+
+    offload_feasible = (
+        private_blocks >= cfg.min_offload_blocks
+        and expected_rtt_ms > dma_ms * 1.15
+        and host_capacity >= private_blocks
+    )
+    if offload_feasible:
+        host_share = private_blocks / max(host_capacity, 1)
+        j_offload = (
+            cfg.latency_weight * t_exposed
+            + cfg.pcie_energy_weight * (2.0 * dma_ms)
+            + cfg.host_opp_cost_ms_per_gb_s * host_share * (expected_rtt_ms / 1000.0)
+        )
+    else:
+        j_offload = float("inf")
+
+    # 3. EVICT + RECOMPUTE cost
+    j_evict = (cfg.latency_weight + cfg.compute_weight) * recompute_ms
+
+    if cfg.mode == LeasePolicyMode.EVICT:
+        action = LeaseAction.EVICT_AND_RECOMPUTE
+        trigger_offset_ms = None
+    elif cfg.mode == LeasePolicyMode.PIN_ALL:
+        action = LeaseAction.PIN_HBM
+        trigger_offset_ms = None
+    elif cfg.mode == LeasePolicyMode.LRU_OFFLOAD:
+        action = LeaseAction.OFFLOAD_REACTIVE
+        trigger_offset_ms = None
+    else:
+        if j_pin <= j_offload and j_pin <= j_evict:
+            action = LeaseAction.PIN_HBM
+            trigger_offset_ms = None
+        elif j_offload <= j_evict:
+            action = (
+                LeaseAction.OFFLOAD_AND_PREFETCH
+                if use_prefetch
+                else LeaseAction.OFFLOAD_REACTIVE
+            )
+        else:
+            action = LeaseAction.EVICT_AND_RECOMPUTE
+            trigger_offset_ms = None
+
+    return (
+        action,
+        j_pin,
+        j_offload,
+        j_evict,
+        expected_rtt_ms,
+        dma_ms,
+        recompute_ms,
+        trigger_offset_ms,
+    )
+
+
 class KVLeaseManager:
     """Orchestrates tool-pause KV leases, async D2H offload, and predictive H2D prefetch."""
 
@@ -132,19 +243,7 @@ class KVLeaseManager:
         return len(self._active_leases)
 
     def _marginal_hbm_cost_per_gb_s(self, rho: float) -> float:
-        """Smoothly increasing HBM opportunity cost as utilization crosses watermarks."""
-        cfg = self.config
-        if rho <= cfg.hbm_low_watermark:
-            return cfg.hbm_opp_cost_base_ms_per_gb_s * (0.25 + 0.75 * (rho / max(cfg.hbm_low_watermark, 0.01)))
-        if rho <= cfg.hbm_high_watermark:
-            frac = (rho - cfg.hbm_low_watermark) / max(cfg.hbm_high_watermark - cfg.hbm_low_watermark, 0.01)
-            return cfg.hbm_opp_cost_base_ms_per_gb_s + frac * (cfg.hbm_opp_cost_pressure_gain * 0.45)
-        excess = (rho - cfg.hbm_high_watermark) / max(1.0 - cfg.hbm_high_watermark, 0.01)
-        # Convex pressure barrier near HBM exhaustion
-        return (
-            cfg.hbm_opp_cost_base_ms_per_gb_s
-            + cfg.hbm_opp_cost_pressure_gain * (0.45 + 0.55 * (1.0 + excess) ** 2)
-        )
+        return _marginal_hbm_cost(self.config, rho)
 
     def evaluate_costs(
         self,
@@ -155,90 +254,17 @@ class KVLeaseManager:
         hbm_pressure: float,
     ) -> tuple[LeaseAction, float, float, float, float, float, float, float | None]:
         """Compute (action, j_pin, j_offload, j_evict, expected_rtt_ms, dma_ms, recompute_ms, trigger_offset_ms)."""
-        cfg = self.config
-        st = self.latency.stats(tool_name)
-        expected_rtt_ms = st.mean_ms
-        private_tokens = private_blocks * self.pool.block_size
-
-        dma_ms = self.hardware.dma_ms(private_tokens)
-        recompute_ms = self.hardware.prefill_ms(private_tokens, total_context_tokens)
-
-        # 1. PIN cost: HBM capacity-share opportunity cost (scale-invariant across pool sizes & models).
-        # Holding a fraction `hbm_share` of the HBM KV pool across E[T_tau] seconds blocks concurrent
-        # admission / forces prefix eviction proportional to marginal pressure lambda_hbm(rho).
-        hbm_share = private_blocks / max(self.pool.hbm_capacity, 1)
-        lam_hbm = self._marginal_hbm_cost_per_gb_s(hbm_pressure)
-        j_pin = lam_hbm * hbm_share * (expected_rtt_ms / 1000.0)
-
-        # 2. OFFLOAD cost: exposed reload stall + PCIe overhead + cheap Host DRAM occupancy
-        use_prefetch = (
-            cfg.mode == LeasePolicyMode.KESTREL and cfg.enable_predictive_prefetch
-        )
-        if use_prefetch:
-            q_rtt = self.latency.quantile(tool_name, cfg.prefetch_quantile)
-            trigger_offset_ms = max(dma_ms, q_rtt - dma_ms)
-            t_exposed = self.latency.expected_exposed_reload_ms(
-                tool_name, dma_ms, trigger_offset_ms
-            )
-        else:
-            trigger_offset_ms = None
-            t_exposed = dma_ms
-
-        # Cannot finish D2H before tool returns if expected RTT <= dma_ms
-        offload_feasible = (
-            private_blocks >= cfg.min_offload_blocks
-            and expected_rtt_ms > dma_ms * 1.15
-            and self.pool.host_capacity >= private_blocks
-        )
-        if offload_feasible:
-            host_share = private_blocks / max(self.pool.host_capacity, 1)
-            j_offload = (
-                cfg.latency_weight * t_exposed
-                + cfg.pcie_energy_weight * (2.0 * dma_ms)
-                + cfg.host_opp_cost_ms_per_gb_s * host_share * (expected_rtt_ms / 1000.0)
-            )
-        else:
-            j_offload = float("inf")
-
-        # 3. EVICT + RECOMPUTE cost
-        j_evict = (cfg.latency_weight + cfg.compute_weight) * recompute_ms
-
-        # Policy mode selection
-        if cfg.mode == LeasePolicyMode.EVICT:
-            action = LeaseAction.EVICT_AND_RECOMPUTE
-            trigger_offset_ms = None
-        elif cfg.mode == LeasePolicyMode.PIN_ALL:
-            action = LeaseAction.PIN_HBM
-            trigger_offset_ms = None
-        elif cfg.mode == LeasePolicyMode.LRU_OFFLOAD:
-            # Tool-unaware reactive LRU offload: blocks stay evictable in HBM and are passively
-            # demoted to Host DRAM on HBM eviction pressure, then reactively reloaded on resume.
-            action = LeaseAction.OFFLOAD_REACTIVE
-            trigger_offset_ms = None
-        else:
-            # KESTREL or KESTREL_NO_PREFETCH: pick exact argmin of expected cost
-            if j_pin <= j_offload and j_pin <= j_evict:
-                action = LeaseAction.PIN_HBM
-                trigger_offset_ms = None
-            elif j_offload <= j_evict:
-                action = (
-                    LeaseAction.OFFLOAD_AND_PREFETCH
-                    if use_prefetch
-                    else LeaseAction.OFFLOAD_REACTIVE
-                )
-            else:
-                action = LeaseAction.EVICT_AND_RECOMPUTE
-                trigger_offset_ms = None
-
-        return (
-            action,
-            j_pin,
-            j_offload,
-            j_evict,
-            expected_rtt_ms,
-            dma_ms,
-            recompute_ms,
-            trigger_offset_ms,
+        return evaluate_lease_costs(
+            hardware=self.hardware,
+            config=self.config,
+            latency=self.latency,
+            tool_name=tool_name,
+            private_blocks=private_blocks,
+            total_context_tokens=total_context_tokens,
+            hbm_pressure=hbm_pressure,
+            block_size=self.pool.block_size,
+            hbm_capacity=self.pool.hbm_capacity,
+            host_capacity=self.pool.host_capacity,
         )
 
     def on_tool_pause(

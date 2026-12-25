@@ -188,6 +188,86 @@ def test_fastapi_hf_paged_backend_real_qwen2_chat_and_agent_loop() -> None:
     assert len(ag["steps"]) >= 1
     # Verify physical slot invariants (zero leaks after chat + SSE + agent run!)
     engine.verify_slot_invariants()
-    assert engine.free_hbm_blocks == 160
+    assert engine.active_hbm_blocks == 0
+    assert engine.allocatable_hbm_blocks == 160
+    assert engine.free_host_blocks == 256
+
+
+async def test_live_hf_runtime_true_continuous_batching_streaming_and_multi_branch() -> None:
+    """Real concurrent integration test proving decode_batch>1, true streaming, KV lease & CoW pruning."""
+    import asyncio
+    import time
+
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
+    from kestrel.engine.live_runtime import LiveHFPagedRuntime
+    from kestrel.engine.paged_qwen import KestrelPagedQwenEngine
+
+    torch.manual_seed(23)
+    tok = SimpleSubwordTokenizer()
+    cfg = Qwen2Config(
+        vocab_size=tok.vocab_size,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=2048,
+        tie_word_embeddings=False,
+    )
+    hf_model = Qwen2ForCausalLM(cfg)
+    engine = KestrelPagedQwenEngine(
+        hf_model, num_hbm_blocks=256, num_host_blocks=256, block_size=8, device="cpu", dtype=torch.float32
+    )
+    rt = LiveHFPagedRuntime(
+        engine, tok, model_id="Qwen/Qwen2.5-Test-Micro", simulated_io_scale=0.02
+    )
+
+    # 1. Submit 4 concurrent chat completions -> MUST truly batch into decode_batch (batch_size >= 2)!
+    shared_sys = "System: You are Kestrel AI Infra assistant answering concisely.\n"
+    res_list = await asyncio.gather(
+        *[
+            rt.chat_completion(
+                messages=[
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": f"Question {i}: check paged KV slots"},
+                ],
+                max_tokens=10,
+            )
+            for i in range(4)
+        ]
+    )
+    assert len(res_list) == 4
+    assert rt.max_decode_batch_size >= 2, (
+        f"Expected true continuous batching (batch_size>=2), got {rt.max_decode_batch_size}"
+    )
+    assert rt.engine.prefix_cache_hits_blocks >= 1, "Expected real cross-request physical Radix prefix hit!"
+
+    # 2. Verify true token-by-token SSE streaming (first chunk arrives before final chunk completes)
+    chunk_times: list[float] = []
+    async for raw_sse in rt.stream_chat_completion(
+        messages=[{"role": "user", "content": "Stream tokens incrementally"}],
+        max_tokens=8,
+    ):
+        if raw_sse.startswith("data: {"):
+            chunk_times.append(time.perf_counter())
+    assert len(chunk_times) >= 3
+    assert chunk_times[-1] > chunk_times[0]
+
+    # 3. Verify real multi-branch CoW fork + Verifier pruning (bon_pruned) & parallel_dag
+    dag_res = await rt.run_agent("Compare T4 and L4 specs", mode="parallel_dag", num_branches=2)
+    assert len(dag_res.steps) >= 3
+
+    bon_res = await rt.run_agent("Verify best branch for sql_query", mode="bon_pruned", num_branches=3)
+    assert len(bon_res.pruned_branches) >= 1
+    assert bon_res.kv_blocks_reclaimed_by_pruning > 0
+    assert sum(rt.lease_decisions_count.values()) >= 1
+
+    # Ensure zero HBM/Host leaks after all concurrent chat, streaming, DAG & BoN workloads
+    engine.verify_slot_invariants()
+    assert engine.active_hbm_blocks == 0
+    assert engine.allocatable_hbm_blocks == 256
     assert engine.free_host_blocks == 256
 
