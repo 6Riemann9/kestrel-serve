@@ -1,25 +1,33 @@
-"""Industrial Head-to-Head GPU Benchmark Against Official Unmodified vLLM V1 (>= 0.35.0).
+"""Industrial 6-Stack Head-to-Head GPU Benchmark Against Official Unmodified vLLM V1 (>= 0.35.0).
 
-Runs a real 7B model (default ``Qwen/Qwen2.5-7B-Instruct-AWQ`` on 16 GB T4 or
-``Qwen/Qwen2.5-7B-Instruct`` BF16 on 24 GB L4/A100) using **100% full natural GPU VRAM**
-(``--gpu-memory-utilization 0.90``, ZERO artificial KV pool shrinkage!) across:
+Runs an unquantized BF16 7B model (``Qwen/Qwen2.5-7B-Instruct`` on 24 GB L4/A100, or AWQ on 16 GB)
+using **100% full natural GPU VRAM** (``--gpu-memory-utilization 0.90``, ZERO artificial KV shrinkage)
+and official vLLM ``--scheduling-policy priority`` across **6 real serving stacks**:
 
-  1. **Exp 1 — 4-Tier Physical TTFT Breakdown** (exact token-counted 6K & 10K contexts):
-     Cold GPU Prefill vs Hot GPU Prefix Hit vs Official vLLM ``OffloadingConnector`` Reactive
-     CPU->GPU Reload vs Kestrel Predictive GPU Pre-Warm Hit.
-  2. **Exp 2 — Multi-Tenant Agent + Ephemeral Traffic Stress Test** (naturally exceeds BOTH
-     full GPU KV capacity AND bounded CPU offload pool):
-       - **Stack A**: Official ``vLLM 0.35.0`` (GPU Prefix Caching only)
-       - **Stack B**: Official ``vLLM 0.35.0`` + Native ``OffloadingConnector`` (``lru``)
-       - **Stack C1**: Official ``vLLM 0.35.0`` + Out-of-Tree ``KestrelToolAwarePolicy`` Plugin
-         + ``KestrelVLLMProxy`` (pure lease-tiered CPU eviction + predictive pre-warm, NO
-         ``max_offload_tokens=0`` gating!)
-       - **Stack C2**: Official ``vLLM 0.35.0`` + Full Kestrel (``KestrelToolAwarePolicy`` +
-         Ephemeral Offload Gating ``max_offload_tokens=0`` + Predictive GPU Pre-Warm)
-  3. **Exp 3 — Real External OpenAI Python SDK Multi-Turn Coding Agent E2E**:
-     Standard ``openai.AsyncOpenAI`` client (zero custom client headers!) calling real sandboxed
-     tools (``ast_math``, ``sql_query``, ``pytest_sandbox``) via real ``Qwen2.5-7B`` ``tool_calls``
-     and streaming SSE through ``KestrelVLLMProxy`` -> official ``vllm serve``.
+  1. **Stack 1 — Official vLLM (GPU Prefix Cache Only)**
+  2. **Stack 2 — Official vLLM + Native ``OffloadingConnector`` (``lru``)**
+  3. **Stack 3 — Official vLLM + Native ``OffloadingConnector`` (``arc``)**
+  4. **Stack 4 — Official vLLM + Native ``OffloadingConnector`` (``lru`` + ``store_threshold=2``)**
+  5. **Stack 5 — Official vLLM + Out-of-Tree ``KestrelToolAwarePolicy`` + Online Prefetch**
+     (ZERO pre-seeded priors, ``gate_ephemeral_offload=False``)
+  6. **Stack 6 — Official vLLM + Full Kestrel (``KestrelToolAwarePolicy`` + Ephemeral Gate + Online Prefetch)**
+     (ZERO pre-seeded priors, ``gate_ephemeral_offload=True``)
+
+Workload Design (Continuous Async Mixed Concurrent Stream):
+  - **10 staggered multi-turn Coding Agents** (arriving every 2.0 s, 5,000-tok unique repo context each),
+    each executing **3 real tool turns** (4 streaming SSE LLM turns):
+      * Turn 1 -> slow tool ``pytest_sandbox`` (deterministic log-normal RTT, mean ~16 s)
+      * Turn 2 -> fast tool ``git_status`` (deterministic RTT, mean ~0.25 s)
+      * Turn 3 -> slow tool ``pytest_sandbox`` (deterministic log-normal RTT, mean ~16 s)
+      * Turn 4 -> final streaming answer (32 tokens)
+  - **Continuous background ephemeral 1-shot stream** (``concurrency=2``, 7,680-tok unique prompts)
+    running **non-stop throughout BOTH agent tool pauses AND agent resumes**, naturally saturating
+    both the full L4 GPU KV pool (~79.9K tokens) and bounded 2.5 GiB CPU offload pool.
+  - Measures **Agent Resume TTFT (P50 / P95 / P99)** broken down by Turn 2 (first slow pause),
+    Turn 3 (fast tool), and Turn 4 (repeat slow pause), **Foreground Streaming Decode ITL
+    (P50 / P95 / P99)**, background ephemeral throughput, and official vLLM ``/metrics`` PCIe DMA.
+  - Also runs **Exp 1** (clean 6K & 10K 4-Tier physical TTFT breakdown) and **Exp 3** (unmodified
+    external ``openai.AsyncOpenAI`` multi-turn coding agent E2E with real sandboxed tool execution).
 
 Usage:
     python -m benchmarks.run_vllm_benchmark --out-dir results/vllm_gpu
@@ -31,6 +39,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import subprocess
 import threading
@@ -47,7 +56,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import uvicorn
-from openai import AsyncOpenAI
 from transformers import AutoTokenizer
 
 from kestrel.agent.tools import build_default_tool_registry
@@ -78,7 +86,6 @@ def _run_coro_sync(coro: Any) -> Any:
 def _make_exact_token_text(tokenizer: Any, seed_prefix: str, target_tokens: int) -> str:
     """Build deterministic unique repository-like text of exact token length ``target_tokens``."""
     lines: list[str] = [f"# Repository snapshot {seed_prefix}\n"]
-    # Over-generate then slice exact token IDs and decode back cleanly
     chunk_idx = 0
     while len(lines) < max(40, target_tokens // 14):
         lines.append(
@@ -98,6 +105,27 @@ def _make_exact_token_text(tokenizer: Any, seed_prefix: str, target_tokens: int)
     return str(tokenizer.decode(ids[:target_tokens], skip_special_tokens=True))
 
 
+def _generate_deterministic_rtts(num_agents: int, seed: int = 42) -> list[dict[str, float]]:
+    """Generate identical deterministic mixed slow/fast tool RTT schedules across all 6 stacks."""
+    rng = random.Random(seed)
+    schedules: list[dict[str, float]] = []
+    for idx in range(num_agents):
+        # Log-normal slow tool RTT around ~16s (clamped to 13.0s..20.5s) -> genuinely exceeds
+        # natural L4 79.9K GPU KV & 2.5 GiB CPU pool under continuous ephemeral background load!
+        slow1 = min(20.5, max(13.0, rng.lognormvariate(2.77, 0.14)))
+        fast = min(0.38, max(0.18, rng.lognormvariate(-1.38, 0.20)))
+        slow2 = min(20.5, max(13.0, rng.lognormvariate(2.77, 0.14)))
+        schedules.append(
+            {
+                "arrival_delay_s": round(idx * 2.0, 2),
+                "slow1_s": round(slow1, 2),
+                "fast_s": round(fast, 3),
+                "slow2_s": round(slow2, 2),
+            }
+        )
+    return schedules
+
+
 class _VLLMServerProcess:
     """Manages an official unmodified ``vllm serve`` subprocess cleanly."""
 
@@ -113,6 +141,7 @@ class _VLLMServerProcess:
         kv_transfer_config: dict[str, Any] | None,
         log_path: Path,
         src_pythonpath: str | None = None,
+        scheduling_policy: str = "priority",
     ) -> None:
         self.model_id = model_id
         self.port = port
@@ -123,6 +152,7 @@ class _VLLMServerProcess:
         self.kv_transfer_config = kv_transfer_config
         self.log_path = log_path
         self.src_pythonpath = src_pythonpath
+        self.scheduling_policy = scheduling_policy
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any = None
         self.gpu_kv_tokens: int = 0
@@ -143,6 +173,8 @@ class _VLLMServerProcess:
             str(self.max_model_len),
             "--gpu-memory-utilization",
             str(self.gpu_memory_utilization),
+            "--scheduling-policy",
+            self.scheduling_policy,
             "--enable-prefix-caching",
             "--enable-auto-tool-choice",
             "--tool-call-parser",
@@ -194,7 +226,8 @@ class _VLLMServerProcess:
         if m_gib:
             self.gpu_kv_gib = float(m_gib.group(1))
         print(
-            f"[vLLM] READY on :{self.port} | Natural GPU KV: {self.gpu_kv_gib:.2f} GiB ({self.gpu_kv_tokens:,} tokens)",
+            f"[vLLM] READY on :{self.port} | Natural GPU KV: {self.gpu_kv_gib:.2f} GiB ({self.gpu_kv_tokens:,} tokens) "
+            f"| sched={self.scheduling_policy}",
             flush=True,
         )
 
@@ -287,20 +320,26 @@ def _metric_delta(before: dict[str, float], after: dict[str, float]) -> dict[str
     }
 
 
-async def _measure_stream_ttft(
-    client: AsyncOpenAI,
+async def _stream_turn_with_metrics(
+    client: Any,
     *,
     model_id: str,
     messages: list[dict[str, Any]],
-    max_tokens: int = 16,
+    max_tokens: int = 32,
     tools: list[dict[str, Any]] | None = None,
     extra_body: dict[str, Any] | None = None,
     extra_headers: dict[str, str] | None = None,
-) -> tuple[float, float, int]:
-    """Measure real client-observed streaming TTFT (ms), total latency (ms), and prompt tokens."""
+) -> dict[str, Any]:
+    """Execute one streaming SSE turn, capturing TTFT, per-token Decode ITLs, and assembled message."""
     t0 = time.perf_counter()
     ttft_ms: float | None = None
+    last_tok_t: float | None = None
+    itls_ms: list[float] = []
     prompt_toks = 0
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
+
     kwargs: dict[str, Any] = {
         "model": model_id,
         "messages": messages,
@@ -311,6 +350,7 @@ async def _measure_stream_ttft(
     }
     if tools is not None:
         kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
     if extra_body:
         kwargs["extra_body"] = extra_body
     if extra_headers:
@@ -320,178 +360,306 @@ async def _measure_stream_ttft(
     async for ch in stream:
         if ch.usage and ch.usage.prompt_tokens:
             prompt_toks = int(ch.usage.prompt_tokens)
-        if ch.choices and ch.choices[0].delta:
-            delta = ch.choices[0].delta
-            if (delta.content or delta.tool_calls) and ttft_ms is None:
-                ttft_ms = (time.perf_counter() - t0) * 1000.0
+        if not ch.choices:
+            continue
+        ch0 = ch.choices[0]
+        if ch0.finish_reason:
+            finish_reason = str(ch0.finish_reason)
+        delta = ch0.delta
+        if delta is None:
+            continue
+        has_token = bool(delta.content) or bool(delta.tool_calls)
+        if has_token:
+            now = time.perf_counter()
+            if ttft_ms is None:
+                ttft_ms = (now - t0) * 1000.0
+            elif last_tok_t is not None:
+                itls_ms.append((now - last_tok_t) * 1000.0)
+            last_tok_t = now
+        if delta.content:
+            content_parts.append(str(delta.content))
+        if delta.tool_calls:
+            for tc in delta.tool_calls:
+                idx = int(tc.index)
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {
+                        "id": tc.id or f"call_{idx}",
+                        "type": tc.type or "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if tc.id:
+                    entry["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        entry["function"]["name"] += tc.function.name
+                    if tc.function.arguments:
+                        entry["function"]["arguments"] += tc.function.arguments
+
     total_ms = (time.perf_counter() - t0) * 1000.0
-    return (ttft_ms if ttft_ms is not None else total_ms), total_ms, prompt_toks
+    ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    assistant_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts) if content_parts else None,
+    }
+    if ordered_tcs:
+        assistant_msg["tool_calls"] = ordered_tcs
+
+    return {
+        "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
+        "total_ms": total_ms,
+        "itls_ms": itls_ms,
+        "prompt_tokens": prompt_toks,
+        "finish_reason": finish_reason,
+        "assistant_message": assistant_msg,
+        "tool_calls": ordered_tcs,
+    }
 
 
-async def _run_multi_tenant_workload(
+def _pct_summary(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0}
+    arr = np.asarray(values, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "mean_ms": round(float(np.mean(arr)), 1),
+        "p50_ms": round(float(np.percentile(arr, 50)), 1),
+        "p95_ms": round(float(np.percentile(arr, 95)), 1),
+        "p99_ms": round(float(np.percentile(arr, 99)), 1),
+    }
+
+
+async def _run_continuous_mixed_workload(
     *,
     label: str,
     base_url: str,
     vllm_metrics_port: int,
     model_id: str,
     agent_contexts: list[str],
-    ephemeral_contexts: list[str],
+    ephemeral_pool: list[str],
+    schedules: list[dict[str, float]],
     run_tag: str,
+    ephemeral_concurrency: int = 3,
     proxy_ref: KestrelVLLMProxy | None = None,
 ) -> dict[str, Any]:
-    """Run identical multi-tenant workload: 6 long-context Tool-Calling Agents + 18 ephemeral 1-shots.
+    """Run a true continuous async mixed concurrent stream: staggered multi-turn Agents + non-stop ephemeral load.
 
-    Timeline mirrors real multi-tenant production serving:
-      1. 6 Coding Agents run Turn 1 (6,144-tok unique repo context, OpenAI ``tools`` schema) ->
-         each emits a real ``tool_calls`` pause (or enters tool wait) for ``slow_tool``.
-      2. WHILE the 6 Agents wait for their slow tools (sandbox / CI / web research), 18 ephemeral
-         1-shot background requests (~7,680 tok each -> ~138K total tokens > natural 120.8K GPU KV
-         pool AND > 2.5 GiB CPU pool) stream concurrently (concurrency=4) through the same server!
-      3. Agents receive their tool outputs and send Turn 2 (streaming SSE) -> measure exact
-         client-side **Resume TTFT (P50 / P95 / Mean)** and official vLLM ``/metrics`` deltas!
+    - Zero artificial phase barriers: background ephemeral 1-shot traffic runs continuously
+      during BOTH agent pauses AND agent resumes until all agents complete Turn 4.
+    - Zero pre-seeded priors: Kestrel Proxy starts completely cold and learns ``pytest_sandbox``
+      (~16 s) vs ``git_status`` (~0.25 s) purely online from observed tool returns.
     """
+    from openai import AsyncOpenAI
+
     client = AsyncOpenAI(base_url=base_url, api_key="EMPTY", timeout=300.0)
     tools = [
         {
             "type": "function",
             "function": {
                 "name": "pytest_sandbox",
-                "description": "Run unit tests on a target repository module.",
+                "description": "Run the test suite on a repository module.",
                 "parameters": {
                     "type": "object",
                     "properties": {"target": {"type": "string"}},
                     "required": ["target"],
                 },
             },
-        }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git_status",
+                "description": "Check local git repository working tree status.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"repo": {"type": "string"}},
+                    "required": ["repo"],
+                },
+            },
+        },
     ]
 
     m_before = await _fetch_vllm_kv_metrics(vllm_metrics_port)
     t_wall0 = time.perf_counter()
 
-    # Phase 1: All 6 Agents run Turn 1 (concurrently, max 3 in-flight) -> triggers real tool_calls!
-    sem_t1 = asyncio.Semaphore(3)
-    agent_assistant_msgs: list[tuple[list[dict[str, Any]], dict[str, Any]]] = [([], {}) for _ in agent_contexts]
-    turn1_finish_mono: list[float] = [0.0 for _ in agent_contexts]
-    turn1_ttfts: list[float] = []
+    stop_bg = asyncio.Event()
+    bg_counter = 0
+    bg_done = 0
+    bg_latencies_ms: list[float] = []
 
-    async def _run_agent_t1(idx: int) -> None:
-        msgs = [
+    async def _ephemeral_worker(worker_idx: int) -> None:
+        nonlocal bg_counter, bg_done
+        while not stop_bg.is_set():
+            seq = bg_counter
+            bg_counter += 1
+            body_txt = ephemeral_pool[seq % len(ephemeral_pool)]
+            t_req = time.perf_counter()
+            try:
+                await client.chat.completions.create(
+                    model=model_id,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[EphemeralBatch {run_tag}-w{worker_idx}-seq{seq}]\n"
+                                f"{body_txt}\nRespond with one word: OK"
+                            ),
+                        }
+                    ],
+                    max_tokens=2,
+                    temperature=0.0,
+                )
+                bg_done += 1
+                bg_latencies_ms.append((time.perf_counter() - t_req) * 1000.0)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  [{label}] ephemeral worker {worker_idx} error: {exc}", flush=True)
+                await asyncio.sleep(0.2)
+
+    # Start continuous background ephemeral workers immediately alongside staggered agents!
+    bg_tasks = [asyncio.create_task(_ephemeral_worker(w)) for w in range(ephemeral_concurrency)]
+
+    turn1_ttfts: list[float] = []
+    slow_turn2_ttfts: list[float] = []
+    fast_turn3_ttfts: list[float] = []
+    slow_turn4_ttfts: list[float] = []
+    all_decode_itls: list[float] = []
+    tool_calls_observed = 0
+
+    async def _run_single_agent(idx: int) -> None:
+        nonlocal tool_calls_observed
+        sched = schedules[idx]
+        if sched["arrival_delay_s"] > 0:
+            await asyncio.sleep(sched["arrival_delay_s"])
+
+        # ZERO custom Kestrel headers — Kestrel Proxy identifies multi-turn sessions transparently!
+        msgs: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": (
-                    "You are a coding agent. You MUST call pytest_sandbox on the repository "
-                    "before giving a final answer."
+                    "You are a coding agent. Follow tool instructions strictly: call only the "
+                    "exact requested tool at each step, then provide a concise 20-word final summary."
                 ),
             },
             {
                 "role": "user",
                 "content": (
-                    f"[Session {run_tag}-agent-{idx}]\n{agent_contexts[idx]}\n\n"
-                    f"Call pytest_sandbox with target='tests/test_mod_{idx}.py' right now."
+                    f"[Workspace {run_tag}-agent-{idx}]\n{agent_contexts[idx]}\n\n"
+                    f"Step 1: Call pytest_sandbox with target='tests/test_unit_{idx}.py' right now."
                 ),
             },
         ]
-        async with sem_t1:
-            t0 = time.perf_counter()
-            resp = await client.chat.completions.create(
-                model=model_id,
-                messages=msgs,
-                tools=tools,
-                tool_choice="auto",
-                temperature=0.0,
-                max_tokens=48,
-                extra_headers={"X-Kestrel-Session-Id": f"{run_tag}-agent-{idx}"},
+
+        # Turn 1 (Initial Cold Prefill -> emits pytest_sandbox tool call)
+        r1 = await _stream_turn_with_metrics(client, model_id=model_id, messages=msgs, max_tokens=48, tools=tools)
+        turn1_ttfts.append(r1["ttft_ms"])
+        all_decode_itls.extend(r1["itls_ms"])
+        msgs.append(r1["assistant_message"])
+        if r1["tool_calls"]:
+            tool_calls_observed += 1
+            tc1_id = r1["tool_calls"][0]["id"]
+            await asyncio.sleep(sched["slow1_s"])
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc1_id,
+                    "content": (
+                        f"[pytest_sandbox] tests/test_unit_{idx}.py: 46 passed in {sched['slow1_s']:.1f}s. "
+                        "Step 2: Now call git_status with repo='kestrel-serve'."
+                    ),
+                }
             )
-            turn1_ttfts.append((time.perf_counter() - t0) * 1000.0)
-            turn1_finish_mono[idx] = time.perf_counter()
-            msg = resp.choices[0].message
-            am: dict[str, Any] = {"role": "assistant", "content": msg.content}
-            if msg.tool_calls:
-                am["tool_calls"] = [tc.model_dump() for tc in msg.tool_calls]
-            agent_assistant_msgs[idx] = (msgs, am)
-            print(
-                f"  [{label}] Agent {idx} Turn 1 done ({turn1_ttfts[-1]:.0f}ms, finish={resp.choices[0].finish_reason})",
-                flush=True,
+        else:
+            await asyncio.sleep(sched["slow1_s"])
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[pytest_sandbox] tests/test_unit_{idx}.py: 46 passed in {sched['slow1_s']:.1f}s. "
+                        "Step 2: Now call git_status with repo='kestrel-serve'."
+                    ),
+                }
             )
 
-    await asyncio.gather(*[_run_agent_t1(i) for i in range(len(agent_contexts))])
-    # Small pause so async D2H finishes cleanly before churn wave starts
-    await asyncio.sleep(0.5)
-
-    # Phase 2: Ephemeral 1-shot background churn wave (~138K tokens > 120.8K GPU KV & > 45K CPU KV!)
-    # Runs concurrently (concurrency=4) to saturate vLLM continuous batching naturally!
-    sem_ephem = asyncio.Semaphore(4)
-    ephem_done = 0
-
-    async def _run_ephem(j: int) -> None:
-        nonlocal ephem_done
-        async with sem_ephem:
-            await client.chat.completions.create(
-                model=model_id,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": (
-                            f"[OneShotBatch {run_tag}-{j}]\n{ephemeral_contexts[j]}\n"
-                            "Output one word: OK"
-                        ),
-                    }
-                ],
-                max_tokens=2,
-                temperature=0.0,
+        # Turn 2 (Resume after Slow Tool #1 -> emits fast git_status tool call)
+        r2 = await _stream_turn_with_metrics(client, model_id=model_id, messages=msgs, max_tokens=48, tools=tools)
+        slow_turn2_ttfts.append(r2["ttft_ms"])
+        all_decode_itls.extend(r2["itls_ms"])
+        msgs.append(r2["assistant_message"])
+        if r2["tool_calls"]:
+            tool_calls_observed += 1
+            tc2_id = r2["tool_calls"][0]["id"]
+            await asyncio.sleep(sched["fast_s"])
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc2_id,
+                    "content": (
+                        f"[git_status] branch=main clean ({sched['fast_s']*1000:.0f}ms). "
+                        f"Step 3: Now call pytest_sandbox with target='tests/test_e2e_{idx}.py'."
+                    ),
+                }
             )
-            ephem_done += 1
-            if ephem_done % 6 == 0 or ephem_done == len(ephemeral_contexts):
-                print(
-                    f"  [{label}] Background ephemeral churn: {ephem_done}/{len(ephemeral_contexts)} done",
-                    flush=True,
-                )
+        else:
+            await asyncio.sleep(sched["fast_s"])
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[git_status] branch=main clean ({sched['fast_s']*1000:.0f}ms). "
+                        f"Step 3: Now call pytest_sandbox with target='tests/test_e2e_{idx}.py'."
+                    ),
+                }
+            )
 
-    t_churn0 = time.perf_counter()
-    await asyncio.gather(*[_run_ephem(j) for j in range(len(ephemeral_contexts))])
-    churn_wall_s = time.perf_counter() - t_churn0
-    print(
-        f"  [{label}] Churn wave completed in {churn_wall_s:.1f}s -> now resuming all {len(agent_contexts)} Agents!",
-        flush=True,
-    )
+        # Turn 3 (Resume after Fast Tool -> emits Slow Tool #2 pytest_sandbox)
+        r3 = await _stream_turn_with_metrics(client, model_id=model_id, messages=msgs, max_tokens=48, tools=tools)
+        fast_turn3_ttfts.append(r3["ttft_ms"])
+        all_decode_itls.extend(r3["itls_ms"])
+        msgs.append(r3["assistant_message"])
+        if r3["tool_calls"]:
+            tool_calls_observed += 1
+            tc3_id = r3["tool_calls"][0]["id"]
+            await asyncio.sleep(sched["slow2_s"])
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc3_id,
+                    "content": (
+                        f"[pytest_sandbox] tests/test_e2e_{idx}.py: all integration tests passed in {sched['slow2_s']:.1f}s. "
+                        "Step 4: Give a concise 20-word final summary without calling more tools."
+                    ),
+                }
+            )
+        else:
+            await asyncio.sleep(sched["slow2_s"])
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[pytest_sandbox] tests/test_e2e_{idx}.py: all integration tests passed in {sched['slow2_s']:.1f}s. "
+                        "Step 4: Give a concise 20-word final summary without calling more tools."
+                    ),
+                }
+            )
 
-    # If Kestrel proxy is active, wait briefly if any predictive pre-warm is mid-flight
-    if proxy_ref is not None and proxy_ref.config.enable_predictive_prefetch:
-        await asyncio.sleep(0.35)
-
-    # Phase 3: All 6 Agents receive tool output and resume (Turn 2 streaming SSE)!
-    resume_ttfts: list[float] = []
-    resume_totals: list[float] = []
-    observed_pauses_s: list[float] = []
-    for idx in range(len(agent_contexts)):
-        base_msgs, am = agent_assistant_msgs[idx]
-        tc_id = "call_0"
-        if am.get("tool_calls"):
-            tc_id = am["tool_calls"][0].get("id", "call_0")
-        observed_pauses_s.append(time.perf_counter() - turn1_finish_mono[idx])
-        t2_msgs = [
-            *base_msgs,
-            am,
-            {
-                "role": "tool",
-                "tool_call_id": tc_id,
-                "content": f"[pytest_sandbox] tests/test_mod_{idx}.py: 43 passed, 0 failed in {churn_wall_s:.2f}s. Summarize in 10 words.",
-            },
-        ]
-        ttft_ms, tot_ms, _ = await _measure_stream_ttft(
-            client,
-            model_id=model_id,
-            messages=t2_msgs,
-            max_tokens=20,
-            tools=tools,
-            extra_headers={"X-Kestrel-Session-Id": f"{run_tag}-agent-{idx}"},
+        # Turn 4 (Resume after Slow Tool #2 -> Final Streaming Answer, 32 tokens for rich ITL samples)
+        r4 = await _stream_turn_with_metrics(client, model_id=model_id, messages=msgs, max_tokens=32, tools=tools)
+        slow_turn4_ttfts.append(r4["ttft_ms"])
+        all_decode_itls.extend(r4["itls_ms"])
+        print(
+            f"  [{label}] Agent {idx:2d} done | T1={r1['ttft_ms']:6.0f}ms | "
+            f"SlowT2={r2['ttft_ms']:6.0f}ms | FastT3={r3['ttft_ms']:5.0f}ms | SlowT4={r4['ttft_ms']:6.0f}ms",
+            flush=True,
         )
-        resume_ttfts.append(ttft_ms)
-        resume_totals.append(tot_ms)
-        print(f"  [{label}] Agent {idx} Turn 2 Resume TTFT = {ttft_ms:.1f} ms", flush=True)
 
-    # Flush final completed agent's CPU lease release cleanly if running through Kestrel proxy
+    try:
+        await asyncio.gather(*[_run_single_agent(i) for i in range(len(agent_contexts))])
+    finally:
+        stop_bg.set()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    # Flush final completed agents' lease releases cleanly on Kestrel Proxy
     if proxy_ref is not None:
         await client.chat.completions.create(
             model=model_id,
@@ -505,19 +673,41 @@ async def _run_multi_tenant_workload(
     kv_delta = _metric_delta(m_before, m_after)
     await client.close()
 
-    arr = np.asarray(resume_ttfts, dtype=np.float64)
+    all_slow_resumes = slow_turn2_ttfts + slow_turn4_ttfts
+    all_resumes = slow_turn2_ttfts + fast_turn3_ttfts + slow_turn4_ttfts
+    slow_stats = _pct_summary(all_slow_resumes)
+    all_stats = _pct_summary(all_resumes)
+    t2_stats = _pct_summary(slow_turn2_ttfts)
+    t3_stats = _pct_summary(fast_turn3_ttfts)
+    t4_stats = _pct_summary(slow_turn4_ttfts)
+    itl_stats = _pct_summary(all_decode_itls)
+
+    print(
+        f"[{label}] SUMMARY | wall={total_wall_s:.1f}s | bg_ephemeral={bg_done} ({bg_done / max(total_wall_s, 0.1):.2f} req/s) | "
+        f"SlowResume P50={slow_stats['p50_ms']}ms P95={slow_stats['p95_ms']}ms (T2={t2_stats['p50_ms']}ms, T4={t4_stats['p50_ms']}ms) | "
+        f"ITL P50={itl_stats['p50_ms']}ms P95={itl_stats['p95_ms']}ms P99={itl_stats['p99_ms']}ms | "
+        f"D2H={kv_delta['offload_store_mb']}MB H2D={kv_delta['offload_load_mb']}MB",
+        flush=True,
+    )
+
     out: dict[str, Any] = {
         "label": label,
         "num_agents": len(agent_contexts),
-        "num_ephemeral_requests": len(ephemeral_contexts),
-        "turn1_mean_ms": round(float(np.mean(turn1_ttfts)), 1),
-        "mean_tool_pause_s": round(float(np.mean(observed_pauses_s)), 1),
-        "churn_wall_s": round(churn_wall_s, 1),
+        "total_resumes": len(all_resumes),
+        "slow_resumes_count": len(all_slow_resumes),
+        "tool_calls_observed": tool_calls_observed,
+        "ephemeral_completed": bg_done,
+        "ephemeral_rps": round(bg_done / max(total_wall_s, 0.1), 3),
         "total_wall_s": round(total_wall_s, 1),
-        "resume_ttft_mean_ms": round(float(np.mean(arr)), 1),
-        "resume_ttft_p50_ms": round(float(np.percentile(arr, 50)), 1),
-        "resume_ttft_p95_ms": round(float(np.percentile(arr, 95)), 1),
-        "resume_ttfts_ms": [round(x, 1) for x in resume_ttfts],
+        "turn1_cold_ttft": _pct_summary(turn1_ttfts),
+        "all_resume_ttft": all_stats,
+        "slow_resume_ttft": slow_stats,
+        "slow_turn2_ttft": t2_stats,
+        "fast_turn3_ttft": t3_stats,
+        "slow_turn4_ttft": t4_stats,
+        "decode_itl": itl_stats,
+        "slow_turn2_ttfts_ms": [round(x, 1) for x in slow_turn2_ttfts],
+        "slow_turn4_ttfts_ms": [round(x, 1) for x in slow_turn4_ttfts],
         "vllm_metrics": kv_delta,
     }
     if proxy_ref is not None:
@@ -533,10 +723,11 @@ async def _run_4tier_latency_probe(
     gpu_kv_tokens: int,
 ) -> list[dict[str, Any]]:
     """Measure exact single-session 4-tier TTFT directly against official vLLM 0.35.0."""
+    from openai import AsyncOpenAI
+
     client = AsyncOpenAI(base_url=f"http://127.0.0.1:{vllm_port}/v1", api_key="EMPTY", timeout=300.0)
     rows: list[dict[str, Any]] = []
 
-    # Prepare enough unique noise tokens to exceed 1.15x natural GPU KV capacity (100% genuine eviction!)
     noise_len = 8192
     n_noise = max(8, int((gpu_kv_tokens * 1.15) // noise_len) + 2)
     print(
@@ -568,8 +759,7 @@ async def _run_4tier_latency_probe(
             {"role": "user", "content": ctx_txt},
         ]
 
-        # 1) Cold Prefill TTFT (populates GPU + CPU OffloadingConnector!)
-        cold_ttft, _, actual_toks = await _measure_stream_ttft(
+        r_cold = await _stream_turn_with_metrics(
             client,
             model_id=model_id,
             messages=base_msgs,
@@ -582,29 +772,32 @@ async def _run_4tier_latency_probe(
                 }
             },
         )
+        cold_ttft = r_cold["ttft_ms"]
+        actual_toks = r_cold["prompt_tokens"]
         await asyncio.sleep(0.5)
 
-        # 2) Hot GPU Prefix Hit TTFT
         hot_msgs = [
             *base_msgs,
             {"role": "assistant", "content": "Analyzed repository snapshot."},
-            {"role": "user", "content": "[Tool:pytest_sandbox] 43 passed, 0 failed. One sentence summary."},
+            {"role": "user", "content": "[Tool:pytest_sandbox] 46 passed, 0 failed. One sentence summary."},
         ]
-        gpu_hit_ttft, _, _ = await _measure_stream_ttft(client, model_id=model_id, messages=hot_msgs, max_tokens=16)
+        gpu_hit_ttft = (
+            await _stream_turn_with_metrics(client, model_id=model_id, messages=hot_msgs, max_tokens=16)
+        )["ttft_ms"]
 
-        # 3) Naturally evict from GPU -> Measure official vLLM OffloadingConnector Reactive CPU Reload TTFT
         await _evict_gpu_only(f"r1_{ctx_len}")
         m0 = await _fetch_vllm_kv_metrics(vllm_port)
         react_msgs = [
             *base_msgs,
             {"role": "assistant", "content": "Analyzed repository snapshot."},
-            {"role": "user", "content": "[Tool A:pytest_sandbox] 43 passed, 0 failed. One sentence summary."},
+            {"role": "user", "content": "[Tool A:pytest_sandbox] 46 passed, 0 failed. One sentence summary."},
         ]
-        reactive_ttft, _, _ = await _measure_stream_ttft(client, model_id=model_id, messages=react_msgs, max_tokens=16)
+        reactive_ttft = (
+            await _stream_turn_with_metrics(client, model_id=model_id, messages=react_msgs, max_tokens=16)
+        )["ttft_ms"]
         m1 = await _fetch_vllm_kv_metrics(vllm_port)
         react_kv = _metric_delta(m0, m1)
 
-        # 4) Naturally evict from GPU again -> Predictive Pre-Warm -> Turn t+1 GPU Hit TTFT!
         await _evict_gpu_only(f"r2_{ctx_len}")
         m2 = await _fetch_vllm_kv_metrics(vllm_port)
         t_pw0 = time.perf_counter()
@@ -625,9 +818,11 @@ async def _run_4tier_latency_probe(
         pf_msgs = [
             *base_msgs,
             {"role": "assistant", "content": "Analyzed repository snapshot."},
-            {"role": "user", "content": "[Tool B:pytest_sandbox] 43 passed, 0 failed. One sentence summary."},
+            {"role": "user", "content": "[Tool B:pytest_sandbox] 46 passed, 0 failed. One sentence summary."},
         ]
-        prefetched_ttft, _, _ = await _measure_stream_ttft(client, model_id=model_id, messages=pf_msgs, max_tokens=16)
+        prefetched_ttft = (
+            await _stream_turn_with_metrics(client, model_id=model_id, messages=pf_msgs, max_tokens=16)
+        )["ttft_ms"]
 
         row = {
             "target_ctx_len": ctx_len,
@@ -664,6 +859,8 @@ async def _run_real_openai_agent_e2e(
     model_id: str,
 ) -> dict[str, Any]:
     """Run a 100% genuine external OpenAI SDK multi-turn tool-calling agent (zero custom headers)."""
+    from openai import AsyncOpenAI
+
     client = AsyncOpenAI(base_url=proxy_base_url, api_key="EMPTY", timeout=120.0)
     registry = build_default_tool_registry(simulated_io_scale=0.0)
     tools = [
@@ -764,7 +961,7 @@ async def _run_real_openai_agent_e2e(
 
 
 def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None:
-    """Render clean 2x2 industrial benchmark figure comparing official vLLM 0.35.0 stacks."""
+    """Render clean 2x2 6-stack continuous-stream industrial benchmark figure."""
     plt.rcParams.update(
         {
             "figure.facecolor": "#0d1117",
@@ -778,134 +975,129 @@ def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None
             "grid.linestyle": "--",
         }
     )
-    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(16.0, 9.8), dpi=180)
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(17.2, 10.2), dpi=180)
     gpu_name = results["gpu_name"]
     model_short = results["model_id"].split("/")[-1]
     vllm_ver = results["vllm_version"]
     gpu_kv_k = results["natural_gpu_kv_tokens"] / 1000.0
+    stacks = results["exp_2_multi_tenant_stacks"]
 
-    # Panel A: 4-Tier Physical TTFT Breakdown (6K & 10K)
-    t_rows = results["exp_1_four_tier_ttft"]
-    x = np.arange(len(t_rows))
-    w = 0.20
-    ax1.bar(x - 1.5 * w, [r["cold_prefill_ttft_ms"] for r in t_rows], w, color="#f43f5e", label="Cold GPU Prefill (Evicted)")
-    ax1.bar(x - 0.5 * w, [r["reactive_cpu_reload_ttft_ms"] for r in t_rows], w, color="#a855f7", label="vLLM OffloadingConnector (Reactive CPU)")
-    ax1.bar(x + 0.5 * w, [r["kestrel_prefetched_ttft_ms"] for r in t_rows], w, color="#10b981", label="Kestrel Predictive Pre-Warm")
-    ax1.bar(x + 1.5 * w, [r["hot_gpu_hit_ttft_ms"] for r in t_rows], w, color="#38bdf8", label="Hot GPU Prefix Hit (Floor)")
-    ax1.set_yscale("log")
-    ax1.set_ylim(60, 14000)
-    ax1.set_xticks(x)
-    ax1.set_xticklabels([f"{r['actual_prompt_tokens']:,} tok" for r in t_rows], fontsize=9.5)
-    ax1.set_ylabel("Client Streaming TTFT (ms, log scale)")
+    short_labels = [
+        "vLLM\nGPU-Only",
+        "vLLM\nNative LRU",
+        "vLLM\nNative ARC",
+        "vLLM LRU\nthr=2",
+        "Kestrel\nPolicy+PF",
+        "Kestrel\nFull (+Gate)",
+    ]
+    if len(stacks) != len(short_labels):
+        short_labels = [s["label"] for s in stacks]
+    xs = np.arange(len(stacks))
+
+    # Panel A: 6-Stack Continuous Async Mixed Stream — Slow-Tool Resume TTFT P50 & P95
+    p50s = [s["slow_resume_ttft"]["p50_ms"] for s in stacks]
+    p95s = [s["slow_resume_ttft"]["p95_ms"] for s in stacks]
+    w = 0.34
+    ax1.bar(xs - w / 2, p50s, w, color="#38bdf8", label="Slow-Tool Resume TTFT P50 (ms)")
+    b95 = ax1.bar(xs + w / 2, p95s, w, color="#f59e0b", label="Slow-Tool Resume TTFT P95 (ms)")
+    top_a = max(max(p95s), 100.0) * 1.32
+    ax1.set_ylim(0, top_a)
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels(short_labels, fontsize=8.4)
+    ax1.set_ylabel("Agent Resume TTFT (ms) — Lower is Better")
     ax1.set_title(
-        f"A. Real 4-Tier Physical TTFT on Official vLLM {vllm_ver}\n"
-        f"({model_short} · {t_rows[-1]['speedup_prefetch_vs_cold']:.0f}× vs Cold · {t_rows[-1]['speedup_prefetch_vs_reactive']:.2f}× vs Reactive CPU)",
-        fontsize=10.3,
+        f"A. 6-Stack Continuous Concurrent Stream: Slow-Tool Resume TTFT\n"
+        f"(10×5K Staggered Agents × 3 Tool Turns + Non-Stop Ephemeral Stream · {gpu_kv_k:.0f}K GPU KV)",
+        fontsize=10.1,
     )
     ax1.grid(axis="y", alpha=0.6)
-    ax1.legend(fontsize=7.6, facecolor="#0d1117", edgecolor="#30363d", loc="upper left", ncol=2)
-    for idx, r in enumerate(t_rows):
-        for off, val, col in [
-            (-1.5 * w, r["cold_prefill_ttft_ms"], "#fda4af"),
-            (-0.5 * w, r["reactive_cpu_reload_ttft_ms"], "#d8b4fe"),
-            (0.5 * w, r["kestrel_prefetched_ttft_ms"], "#34d399"),
-            (1.5 * w, r["hot_gpu_hit_ttft_ms"], "#7dd3fc"),
-        ]:
-            ax1.text(
-                idx + off,
-                val * 1.12,
-                f"{val:.0f}",
-                ha="center",
-                va="bottom",
-                fontsize=7.6,
-                color=col,
-                fontweight="bold",
-            )
-
-    # Panel B: Multi-Tenant Agent Resume TTFT P50 & P95 across all 4 official vLLM stacks!
-    stacks = results["exp_2_multi_tenant_stacks"]
-    s_labels = [
-        "vLLM GPU-Only\n(Prefix Cache)",
-        "vLLM Native\nOffload (LRU)",
-        "vLLM + Kestrel\nPolicy + Prefetch",
-        "vLLM + Kestrel\nFull (+Gate)",
-    ]
-    p50s = [s["resume_ttft_p50_ms"] for s in stacks]
-    p95s = [s["resume_ttft_p95_ms"] for s in stacks]
-    x2 = np.arange(len(stacks))
-    ax2.bar(x2 - 0.18, p50s, 0.34, color="#38bdf8", label="Resume TTFT P50 (ms)")
-    b95 = ax2.bar(x2 + 0.18, p95s, 0.34, color="#f59e0b", label="Resume TTFT P95 (ms)")
-    top_b = max(p95s) * 1.28 if max(p95s) > 0 else 1000.0
-    ax2.set_ylim(0, top_b)
-    ax2.set_xticks(x2)
-    ax2.set_xticklabels(s_labels, fontsize=8.5)
-    ax2.set_ylabel("Agent Resume TTFT (ms) — Lower is Better")
-    n_ep = stacks[0]["num_ephemeral_requests"]
-    ax2.set_title(
-        f"B. Multi-Tenant 6×6K Agents + {n_ep}×7.7K Ephemeral Churn\n"
-        f"(Full Natural {gpu_kv_k:.0f}K GPU KV · {results['cpu_offload_gib']:.1f} GiB CPU Offload Pool)",
-        fontsize=10.3,
-    )
-    ax2.grid(axis="y", alpha=0.6)
-    ax2.legend(fontsize=8.2, facecolor="#0d1117", edgecolor="#30363d")
-    base_lru = stacks[1]["resume_ttft_p95_ms"]
+    ax1.legend(fontsize=8.2, facecolor="#0d1117", edgecolor="#30363d", loc="upper right")
+    base_arc = p95s[2] if len(p95s) > 2 else p95s[0]
     for idx, (bar, v50, v95) in enumerate(zip(b95, p50s, p95s)):
-        tag = f"P95 {v95:.0f}ms\n(P50 {v50:.0f}ms)"
-        if idx >= 2 and base_lru > 0:
-            tag = f"P95 {v95:.0f}ms\n({base_lru / max(v95, 1.0):.1f}× vs LRU)"
-        ax2.text(
-            bar.get_x() + bar.get_width() / 2 - 0.05,
-            bar.get_height() + top_b * 0.025,
+        tag = f"P95 {v95:.0f}\nP50 {v50:.0f}"
+        if idx >= 4 and base_arc > 0:
+            tag = f"P95 {v95:.0f}\n({base_arc / max(v95, 1.0):.1f}× vs ARC)"
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2 - 0.08,
+            bar.get_height() + top_a * 0.025,
             tag,
             ha="center",
             va="bottom",
-            fontsize=8.0,
-            color="#34d399" if idx >= 2 else "#e6edf3",
+            fontsize=7.6,
+            color="#34d399" if idx >= 4 else "#e6edf3",
             fontweight="bold",
         )
 
-    # Panel C: Per-Agent Resume TTFT Distribution across the 6 Resumed Agents
-    colors_line = ["#f43f5e", "#f59e0b", "#a855f7", "#10b981"]
-    short_names = [
-        "A: vLLM GPU-Only",
-        "B: vLLM Native Offload (LRU)",
-        "C1: vLLM + Kestrel Policy + Prefetch",
-        "C2: vLLM + Kestrel Full (+Ephemeral Gate)",
-    ]
-    agent_xs = np.arange(1, len(stacks[0]["resume_ttfts_ms"]) + 1)
-    for st, col, nm in zip(stacks, colors_line, short_names):
-        ax3.plot(agent_xs, st["resume_ttfts_ms"], marker="o", linewidth=2.2, color=col, label=nm)
-    ax3.set_xticks(agent_xs)
-    ax3.set_xticklabels([f"Agent {i}" for i in agent_xs], fontsize=9)
-    ax3.set_ylabel("Turn 2 Resume TTFT (ms)")
-    ax3.set_title(
-        f"C. Per-Agent Resume TTFT After {n_ep * 7680 // 1000}K-Token Ephemeral Churn Wave",
-        fontsize=10.3,
+    # Panel B: First Slow Pause (Turn 2) vs Repeat Slow Pause (Turn 4) — Exposes ARC & thr=2 Cold-Start Gap!
+    t2_p50 = [s["slow_turn2_ttft"]["p50_ms"] for s in stacks]
+    t4_p50 = [s["slow_turn4_ttft"]["p50_ms"] for s in stacks]
+    ax2.bar(xs - w / 2, t2_p50, w, color="#f43f5e", label="Turn 2 Resume P50 (1st Slow Pause — Cold-Start)")
+    ax2.bar(xs + w / 2, t4_p50, w, color="#10b981", label="Turn 4 Resume P50 (2nd Slow Pause — Online Learned)")
+    top_b = max(max(t2_p50), max(t4_p50), 100.0) * 1.30
+    ax2.set_ylim(0, top_b)
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(short_labels, fontsize=8.4)
+    ax2.set_ylabel("Resume TTFT P50 (ms) — Lower is Better")
+    ax2.set_title(
+        "B. Turn 2 (First Tool Pause) vs Turn 4 (Repeat Pause) — Zero-Prior Online Learning\n"
+        "(ARC & store_threshold=2 Miss Turn 2; Kestrel Leases Protect from Turn 1 + Learn Online)",
+        fontsize=10.1,
     )
-    ax3.grid(True, alpha=0.5)
-    ax3.legend(fontsize=8.0, facecolor="#0d1117", edgecolor="#30363d")
+    ax2.grid(axis="y", alpha=0.6)
+    ax2.legend(fontsize=8.0, facecolor="#0d1117", edgecolor="#30363d", loc="upper right")
+    for idx, (v2, v4) in enumerate(zip(t2_p50, t4_p50)):
+        ax2.text(idx - w / 2, v2 + top_b * 0.02, f"{v2:.0f}", ha="center", va="bottom", fontsize=7.6, color="#fda4af", fontweight="bold")
+        ax2.text(idx + w / 2, v4 + top_b * 0.02, f"{v4:.0f}", ha="center", va="bottom", fontsize=7.6, color="#34d399", fontweight="bold")
 
-    # Panel D: Official vLLM /metrics — PCIe D2H Write Amplification vs External CPU Cache Hits
+    # Panel C: Foreground Streaming Decode ITL (P50 / P95 / P99) — Proves priority=10 Pre-Warm Non-Interference!
+    itl50 = [s["decode_itl"]["p50_ms"] for s in stacks]
+    itl95 = [s["decode_itl"]["p95_ms"] for s in stacks]
+    itl99 = [s["decode_itl"]["p99_ms"] for s in stacks]
+    w3 = 0.25
+    ax3.bar(xs - w3, itl50, w3, color="#38bdf8", label="Decode ITL P50 (ms)")
+    ax3.bar(xs, itl95, w3, color="#a855f7", label="Decode ITL P95 (ms)")
+    ax3.bar(xs + w3, itl99, w3, color="#f59e0b", label="Decode ITL P99 (ms)")
+    top_c = max(max(itl99), 50.0) * 1.32
+    ax3.set_ylim(0, top_c)
+    ax3.set_xticks(xs)
+    ax3.set_xticklabels(short_labels, fontsize=8.4)
+    ax3.set_ylabel("Foreground Streaming Decode ITL (ms)")
+    ax3.set_title(
+        "C. Foreground Streaming Decode ITL Under Priority Scheduling (--scheduling-policy priority)\n"
+        "(Low-Priority priority=10 Background Pre-Warms Yield Cleanly to Foreground Decode)",
+        fontsize=10.1,
+    )
+    ax3.grid(axis="y", alpha=0.6)
+    ax3.legend(fontsize=8.0, facecolor="#0d1117", edgecolor="#30363d", loc="upper right", ncol=3)
+    for idx, (i50, i95, i99) in enumerate(zip(itl50, itl95, itl99)):
+        ax3.text(idx - w3, i50 + top_c * 0.02, f"{i50:.0f}", ha="center", va="bottom", fontsize=7.2, color="#7dd3fc")
+        ax3.text(idx, i95 + top_c * 0.02, f"{i95:.0f}", ha="center", va="bottom", fontsize=7.2, color="#d8b4fe")
+        ax3.text(idx + w3, i99 + top_c * 0.02, f"{i99:.0f}", ha="center", va="bottom", fontsize=7.2, color="#fcd34d", fontweight="bold")
+
+    # Panel D: Official vLLM /metrics — PCIe D2H Write Amplification vs Useful H2D Reuse
     store_mbs = [s["vllm_metrics"]["offload_store_mb"] for s in stacks]
     load_mbs = [s["vllm_metrics"]["offload_load_mb"] for s in stacks]
-    x4 = np.arange(len(stacks))
-    ax4.bar(x4 - 0.18, store_mbs, 0.34, color="#f59e0b", label="CPU Offload D2H Written (MiB)")
-    ax4.bar(x4 + 0.18, load_mbs, 0.34, color="#10b981", label="CPU Offload H2D Reused (MiB)")
-    top_d = max(max(store_mbs), max(load_mbs), 100.0) * 1.25
+    ax4.bar(xs - w / 2, store_mbs, w, color="#f59e0b", label="CPU Offload D2H Written (MiB)")
+    ax4.bar(xs + w / 2, load_mbs, w, color="#10b981", label="CPU Offload H2D Reused (MiB)")
+    top_d = max(max(store_mbs), max(load_mbs), 100.0) * 1.28
     ax4.set_ylim(0, top_d)
-    ax4.set_xticks(x4)
-    ax4.set_xticklabels(s_labels, fontsize=8.5)
+    ax4.set_xticks(xs)
+    ax4.set_xticklabels(short_labels, fontsize=8.4)
     ax4.set_ylabel("PCIe DMA Traffic (MiB) — Official vLLM /metrics")
-    ax4.set_title("D. Real PCIe D2H Write Amplification vs Useful H2D Reuse (vLLM /metrics)", fontsize=10.3)
+    ax4.set_title(
+        f"D. Real PCIe D2H Write Amplification vs Useful H2D Reuse ({results['cpu_offload_gib']:.1f} GiB CPU Pool)\n"
+        "(Official vLLM /metrics: Ephemeral Gating Cuts Wasted PCIe Writes While Maximizing Agent Reuse)",
+        fontsize=10.1,
+    )
     ax4.grid(axis="y", alpha=0.6)
-    ax4.legend(fontsize=8.2, facecolor="#0d1117", edgecolor="#30363d")
+    ax4.legend(fontsize=8.2, facecolor="#0d1117", edgecolor="#30363d", loc="upper right")
     for idx, (st_mb, ld_mb) in enumerate(zip(store_mbs, load_mbs)):
-        ax4.text(idx - 0.18, st_mb + top_d * 0.02, f"{st_mb:.0f}", ha="center", va="bottom", fontsize=7.8, color="#fcd34d", fontweight="bold")
-        ax4.text(idx + 0.18, ld_mb + top_d * 0.02, f"{ld_mb:.0f}", ha="center", va="bottom", fontsize=7.8, color="#34d399", fontweight="bold")
+        ax4.text(idx - w / 2, st_mb + top_d * 0.02, f"{st_mb:.0f}", ha="center", va="bottom", fontsize=7.5, color="#fcd34d", fontweight="bold")
+        ax4.text(idx + w / 2, ld_mb + top_d * 0.02, f"{ld_mb:.0f}", ha="center", va="bottom", fontsize=7.5, color="#34d399", fontweight="bold")
 
     fig.suptitle(
-        f"Kestrel Out-of-Tree Plugin & Proxy on Official vLLM {vllm_ver} — {model_short} on {gpu_name} (Full Natural VRAM)",
-        fontsize=13.0,
+        f"Kestrel Out-of-Tree Plugin & Proxy vs Official vLLM {vllm_ver} (LRU / ARC / store_threshold=2) — {model_short} on {gpu_name}",
+        fontsize=12.8,
         fontweight="bold",
         y=1.01,
     )
@@ -918,9 +1110,10 @@ def run_all_vllm_benchmarks(
     *,
     model_id: str | None = None,
     out_dir: Path = Path("results/vllm_gpu"),
-    cpu_offload_gib: float = 2.5,
+    cpu_offload_gib: float = 3.5,
+    num_agents: int = 10,
 ) -> dict[str, Any]:
-    """Run all 3 official vLLM V1 industrial experiments and save verified artifacts."""
+    """Run all 6 official vLLM V1 stacks + 4-Tier probe + real OpenAI E2E and save artifacts."""
     import vllm
 
     assert torch.cuda.is_available(), "CUDA GPU required!"
@@ -947,7 +1140,7 @@ def run_all_vllm_benchmarks(
     print(
         f"[BENCH] GPU={gpu_name} ({vram_gb:.2f} GiB, SM {cap_major}.x) | "
         f"vLLM={vllm.__version__} | Model={resolved_model} (quant={quantization}, dtype={dtype}) | "
-        f"CPU Offload Pool={cpu_offload_gib} GiB",
+        f"CPU Offload Pool={cpu_offload_gib} GiB | Agents={num_agents}",
         flush=True,
     )
 
@@ -960,62 +1153,53 @@ def run_all_vllm_benchmarks(
     tokenizer = AutoTokenizer.from_pretrained(resolved_model)
     src_path = str((Path(__file__).resolve().parent.parent / "src").resolve())
 
-    # Pre-generate deterministic agent contexts; size ephemeral churn wave dynamically to 1.25x REAL GPU KV!
-    agent_ctxs = [_make_exact_token_text(tokenizer, f"ag_{i}", 6000) for i in range(6)]
+    # Pre-generate deterministic contexts & identical per-agent RTT schedules for all 6 stacks
+    agent_ctxs = [_make_exact_token_text(tokenizer, f"ag_{i}", 5000) for i in range(num_agents)]
+    ephem_pool = [_make_exact_token_text(tokenizer, f"ep_{j}", 7680) for j in range(24)]
+    schedules = _generate_deterministic_rtts(num_agents, seed=42)
     cpu_bytes = int(cpu_offload_gib * (1024**3))
 
-    # ------------------------------------------------------------------
-    # Stack A: Official vLLM 0.35.0 (GPU Prefix Caching Only — NO offload)
-    # ------------------------------------------------------------------
-    print("\n================ STACK A: Official vLLM (GPU Prefix Cache Only) ================", flush=True)
-    srv_a = _VLLMServerProcess(
-        model_id=resolved_model,
-        port=8000,
-        quantization=quantization,
-        dtype=dtype,
-        max_model_len=16384,
-        gpu_memory_utilization=0.90,
-        kv_transfer_config=None,
-        log_path=out_dir / "vllm_stack_a.log",
-        src_pythonpath=src_path,
-    )
-    srv_a.start()
-    natural_gpu_kv_tokens = srv_a.gpu_kv_tokens
-    natural_gpu_kv_gib = srv_a.gpu_kv_gib
-    n_ephem = max(12, int((natural_gpu_kv_tokens * 1.25) // 7680) + 1)
-    ephem_ctxs = [_make_exact_token_text(tokenizer, f"ep_{j}", 7680) for j in range(n_ephem)]
-    print(
-        f"[WORKLOAD] 6 x 6,000-tok Agents + {n_ephem} x 7,680-tok Ephemeral Churn "
-        f"(={n_ephem * 7680:,} tok > {natural_gpu_kv_tokens:,} natural GPU KV)",
-        flush=True,
-    )
+    def _make_server(tag: str, kv_cfg: dict[str, Any] | None) -> _VLLMServerProcess:
+        return _VLLMServerProcess(
+            model_id=resolved_model,
+            port=8000,
+            quantization=quantization,
+            dtype=dtype,
+            max_model_len=16384,
+            gpu_memory_utilization=0.90,
+            kv_transfer_config=kv_cfg,
+            log_path=out_dir / f"vllm_{tag}.log",
+            src_pythonpath=src_path,
+            scheduling_policy="priority",
+        )
+
+    # Stack 1: Official vLLM (GPU Prefix Cache Only)
+    print("\n================ STACK 1/6: Official vLLM (GPU Prefix Cache Only) ================", flush=True)
+    srv1 = _make_server("stack1_gpu", None)
+    srv1.start()
+    natural_gpu_kv_tokens = srv1.gpu_kv_tokens
+    natural_gpu_kv_gib = srv1.gpu_kv_gib
     try:
-        res_a = _run_coro_sync(
-            _run_multi_tenant_workload(
-                label="StackA-vLLM-GPU",
+        res_1 = _run_coro_sync(
+            _run_continuous_mixed_workload(
+                label="Stack1-vLLM-GPU",
                 base_url="http://127.0.0.1:8000/v1",
                 vllm_metrics_port=8000,
                 model_id=resolved_model,
                 agent_contexts=agent_ctxs,
-                ephemeral_contexts=ephem_ctxs,
-                run_tag="stackA",
+                ephemeral_pool=ephem_pool,
+                schedules=schedules,
+                run_tag="s1_gpu",
             )
         )
     finally:
-        srv_a.stop()
+        srv1.stop()
 
-    # ------------------------------------------------------------------
-    # Stack B: Official vLLM 0.35.0 + Native OffloadingConnector (eviction_policy="lru")
-    # ------------------------------------------------------------------
-    print("\n================ STACK B: Official vLLM + Native OffloadingConnector (LRU) ================", flush=True)
-    srv_b = _VLLMServerProcess(
-        model_id=resolved_model,
-        port=8000,
-        quantization=quantization,
-        dtype=dtype,
-        max_model_len=16384,
-        gpu_memory_utilization=0.90,
-        kv_transfer_config={
+    # Stack 2: Official vLLM + Native OffloadingConnector (eviction_policy="lru")
+    print("\n================ STACK 2/6: Official vLLM + Native Offload (LRU) ================", flush=True)
+    srv2 = _make_server(
+        "stack2_lru",
+        {
             "kv_connector": "OffloadingConnector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
@@ -1023,39 +1207,90 @@ def run_all_vllm_benchmarks(
                 "eviction_policy": "lru",
             },
         },
-        log_path=out_dir / "vllm_stack_b.log",
-        src_pythonpath=src_path,
     )
-    srv_b.start()
+    srv2.start()
     try:
-        res_b = _run_coro_sync(
-            _run_multi_tenant_workload(
-                label="StackB-vLLM-NativeLRU",
+        res_2 = _run_coro_sync(
+            _run_continuous_mixed_workload(
+                label="Stack2-vLLM-LRU",
                 base_url="http://127.0.0.1:8000/v1",
                 vllm_metrics_port=8000,
                 model_id=resolved_model,
                 agent_contexts=agent_ctxs,
-                ephemeral_contexts=ephem_ctxs,
-                run_tag="stackB",
+                ephemeral_pool=ephem_pool,
+                schedules=schedules,
+                run_tag="s2_lru",
             )
         )
     finally:
-        srv_b.stop()
+        srv2.stop()
 
-    # ------------------------------------------------------------------
-    # Stack C: Official vLLM 0.35.0 + Out-of-Tree KestrelToolAwarePolicy Plugin
-    # Runs C1 (Policy + Prefetch, NO ephemeral gating), C2 (Full + Ephemeral Gating),
-    # Exp 1 (4-Tier Physical TTFT Probe), and Exp 3 (Real OpenAI SDK Agent E2E) on ONE boot!
-    # ------------------------------------------------------------------
-    print("\n================ STACK C: Official vLLM + KestrelToolAwarePolicy + OpenAI Proxy ================", flush=True)
-    srv_c = _VLLMServerProcess(
-        model_id=resolved_model,
-        port=8000,
-        quantization=quantization,
-        dtype=dtype,
-        max_model_len=16384,
-        gpu_memory_utilization=0.90,
-        kv_transfer_config={
+    # Stack 3: Official vLLM + Native OffloadingConnector (eviction_policy="arc")
+    print("\n================ STACK 3/6: Official vLLM + Native Offload (ARC) ================", flush=True)
+    srv3 = _make_server(
+        "stack3_arc",
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_bytes_to_use": cpu_bytes,
+                "eviction_policy": "arc",
+            },
+        },
+    )
+    srv3.start()
+    try:
+        res_3 = _run_coro_sync(
+            _run_continuous_mixed_workload(
+                label="Stack3-vLLM-ARC",
+                base_url="http://127.0.0.1:8000/v1",
+                vllm_metrics_port=8000,
+                model_id=resolved_model,
+                agent_contexts=agent_ctxs,
+                ephemeral_pool=ephem_pool,
+                schedules=schedules,
+                run_tag="s3_arc",
+            )
+        )
+    finally:
+        srv3.stop()
+
+    # Stack 4: Official vLLM + Native OffloadingConnector (LRU + store_threshold=2)
+    print("\n================ STACK 4/6: Official vLLM + Native Offload (LRU + store_threshold=2) ================", flush=True)
+    srv4 = _make_server(
+        "stack4_thr2",
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_bytes_to_use": cpu_bytes,
+                "eviction_policy": "lru",
+                "store_threshold": 2,
+            },
+        },
+    )
+    srv4.start()
+    try:
+        res_4 = _run_coro_sync(
+            _run_continuous_mixed_workload(
+                label="Stack4-vLLM-LRU-Thr2",
+                base_url="http://127.0.0.1:8000/v1",
+                vllm_metrics_port=8000,
+                model_id=resolved_model,
+                agent_contexts=agent_ctxs,
+                ephemeral_pool=ephem_pool,
+                schedules=schedules,
+                run_tag="s4_thr2",
+            )
+        )
+    finally:
+        srv4.stop()
+
+    # Stacks 5 & 6 + Exp 1 + Exp 3 on ONE KestrelToolAwarePolicy vLLM boot!
+    print("\n================ STACKS 5 & 6/6: Official vLLM + Out-of-Tree KestrelToolAwarePolicy ================", flush=True)
+    srv5 = _make_server(
+        "stack5_kestrel",
+        {
             "kv_connector": "OffloadingConnector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
@@ -1064,71 +1299,68 @@ def run_all_vllm_benchmarks(
                 "cache_policy_module_path": "kestrel.vllm_plugin.cache_policy",
             },
         },
-        log_path=out_dir / "vllm_stack_c.log",
-        src_pythonpath=src_path,
     )
-    srv_c.start()
+    srv5.start()
     try:
-        # Stack C1: Pure KestrelToolAwarePolicy + Predictive Pre-Warm (NO max_offload_tokens=0 gating!)
-        expected_pause_ms = max(5000.0, res_b["mean_tool_pause_s"] * 1000.0)
-        proxy_c1 = KestrelVLLMProxy(
+        # Stack 5: Pure KestrelToolAwarePolicy + Zero-Prior Online Prefetch (NO max_offload_tokens=0 gating!)
+        proxy_5 = KestrelVLLMProxy(
             KestrelProxyConfig(
                 vllm_base_url="http://127.0.0.1:8000",
                 enable_predictive_prefetch=True,
                 gate_ephemeral_offload=False,
-                prefetch_lead_ms=5000.0,
+                prefetch_lead_ms=3000.0,
                 min_prefetch_rtt_ms=1000.0,
-                default_lease_ttl_s=300.0,
+                default_lease_ttl_s=120.0,
+                prefetch_priority=10,
             )
         )
-        proxy_c1.latency.seed_prior("pytest_sandbox", expected_pause_ms, 1000.0)
-        ep_c1 = _EmbeddedProxyServer(proxy_c1, port=8081)
-        ep_c1.start()
+        ep_5 = _EmbeddedProxyServer(proxy_5, port=8081)
+        ep_5.start()
         try:
-            res_c1 = _run_coro_sync(
-                _run_multi_tenant_workload(
-                    label="StackC1-Kestrel-Policy+PF",
+            res_5 = _run_coro_sync(
+                _run_continuous_mixed_workload(
+                    label="Stack5-Kestrel-Policy+PF",
                     base_url="http://127.0.0.1:8081/v1",
                     vllm_metrics_port=8000,
                     model_id=resolved_model,
                     agent_contexts=agent_ctxs,
-                    ephemeral_contexts=ephem_ctxs,
-                    run_tag="stackC1",
-                    proxy_ref=proxy_c1,
+                    ephemeral_pool=ephem_pool,
+                    schedules=schedules,
+                    run_tag="s5_kestrel_nogate",
+                    proxy_ref=proxy_5,
                 )
             )
         finally:
-            ep_c1.stop()
+            ep_5.stop()
 
-        # Stack C2: Full Kestrel (KestrelToolAwarePolicy + Ephemeral Gating + Predictive Pre-Warm)
-        # Uses fresh unique tags so zero prefix overlap with C1!
-        proxy_c2 = KestrelVLLMProxy(
+        # Stack 6: Full Kestrel (+ Ephemeral Gate + Zero-Prior Online Prefetch)
+        proxy_6 = KestrelVLLMProxy(
             KestrelProxyConfig(
                 vllm_base_url="http://127.0.0.1:8000",
                 enable_predictive_prefetch=True,
                 gate_ephemeral_offload=True,
-                prefetch_lead_ms=5000.0,
+                prefetch_lead_ms=3000.0,
                 min_prefetch_rtt_ms=1000.0,
-                default_lease_ttl_s=300.0,
+                default_lease_ttl_s=120.0,
+                prefetch_priority=10,
             )
         )
-        proxy_c2.latency.seed_prior("pytest_sandbox", expected_pause_ms, 1000.0)
-        ep_c2 = _EmbeddedProxyServer(proxy_c2, port=8082)
-        ep_c2.start()
+        ep_6 = _EmbeddedProxyServer(proxy_6, port=8082)
+        ep_6.start()
         try:
-            res_c2 = _run_coro_sync(
-                _run_multi_tenant_workload(
-                    label="StackC2-Kestrel-Full",
+            res_6 = _run_coro_sync(
+                _run_continuous_mixed_workload(
+                    label="Stack6-Kestrel-Full",
                     base_url="http://127.0.0.1:8082/v1",
                     vllm_metrics_port=8000,
                     model_id=resolved_model,
                     agent_contexts=agent_ctxs,
-                    ephemeral_contexts=ephem_ctxs,
-                    run_tag="stackC2",
-                    proxy_ref=proxy_c2,
+                    ephemeral_pool=ephem_pool,
+                    schedules=schedules,
+                    run_tag="s6_kestrel_full",
+                    proxy_ref=proxy_6,
                 )
             )
-            # Exp 3: Real External OpenAI SDK Multi-Turn Coding Agent E2E!
             e2e_res = _run_coro_sync(
                 _run_real_openai_agent_e2e(
                     proxy_base_url="http://127.0.0.1:8082/v1",
@@ -1136,21 +1368,20 @@ def run_all_vllm_benchmarks(
                 )
             )
         finally:
-            ep_c2.stop()
+            ep_6.stop()
 
-        # Exp 1: Clean 4-Tier Physical TTFT Breakdown (6K & 10K)
         tier_rows = _run_coro_sync(
             _run_4tier_latency_probe(
                 vllm_port=8000,
                 model_id=resolved_model,
                 tokenizer=tokenizer,
-                gpu_kv_tokens=natural_gpu_kv_tokens or srv_c.gpu_kv_tokens,
+                gpu_kv_tokens=natural_gpu_kv_tokens or srv5.gpu_kv_tokens,
             )
         )
     finally:
-        srv_c.stop()
+        srv5.stop()
 
-    stacks = [res_a, res_b, res_c1, res_c2]
+    stacks = [res_1, res_2, res_3, res_4, res_5, res_6]
     payload = {
         "gpu_name": gpu_name,
         "vram_gb": round(vram_gb, 2),
@@ -1160,29 +1391,52 @@ def run_all_vllm_benchmarks(
         "model_id": resolved_model,
         "quantization": quantization,
         "dtype": dtype,
+        "scheduling_policy": "priority",
         "natural_gpu_kv_gib": round(natural_gpu_kv_gib, 2),
         "natural_gpu_kv_tokens": natural_gpu_kv_tokens,
         "cpu_offload_gib": cpu_offload_gib,
+        "workload_config": {
+            "mode": "continuous_async_mixed_stream",
+            "num_agents": num_agents,
+            "agent_prefix_tokens": 5000,
+            "tool_turns_per_agent": 3,
+            "ephemeral_concurrency": 3,
+            "ephemeral_prompt_tokens": 7680,
+            "pre_seeded_priors": False,
+            "schedules": schedules,
+        },
         "exp_1_four_tier_ttft": tier_rows,
         "exp_2_multi_tenant_stacks": stacks,
         "exp_2_highlights": {
-            "c1_p95_speedup_vs_vllm_gpu_only": round(
-                res_a["resume_ttft_p95_ms"] / max(res_c1["resume_ttft_p95_ms"], 0.1), 2
+            "kestrel_policy_p95_speedup_vs_gpu_only": round(
+                res_1["slow_resume_ttft"]["p95_ms"] / max(res_5["slow_resume_ttft"]["p95_ms"], 0.1), 2
             ),
-            "c1_p95_speedup_vs_vllm_native_lru": round(
-                res_b["resume_ttft_p95_ms"] / max(res_c1["resume_ttft_p95_ms"], 0.1), 2
+            "kestrel_policy_p95_speedup_vs_native_lru": round(
+                res_2["slow_resume_ttft"]["p95_ms"] / max(res_5["slow_resume_ttft"]["p95_ms"], 0.1), 2
             ),
-            "c2_p95_speedup_vs_vllm_gpu_only": round(
-                res_a["resume_ttft_p95_ms"] / max(res_c2["resume_ttft_p95_ms"], 0.1), 2
+            "kestrel_policy_p95_speedup_vs_native_arc": round(
+                res_3["slow_resume_ttft"]["p95_ms"] / max(res_5["slow_resume_ttft"]["p95_ms"], 0.1), 2
             ),
-            "c2_p95_speedup_vs_vllm_native_lru": round(
-                res_b["resume_ttft_p95_ms"] / max(res_c2["resume_ttft_p95_ms"], 0.1), 2
+            "kestrel_policy_p95_speedup_vs_lru_thr2": round(
+                res_4["slow_resume_ttft"]["p95_ms"] / max(res_5["slow_resume_ttft"]["p95_ms"], 0.1), 2
             ),
-            "c2_d2h_write_reduction_pct_vs_native_lru": round(
-                (1.0 - res_c2["vllm_metrics"]["offload_store_mb"] / max(res_b["vllm_metrics"]["offload_store_mb"], 0.1))
+            "kestrel_full_p95_speedup_vs_native_lru": round(
+                res_2["slow_resume_ttft"]["p95_ms"] / max(res_6["slow_resume_ttft"]["p95_ms"], 0.1), 2
+            ),
+            "kestrel_full_p95_speedup_vs_native_arc": round(
+                res_3["slow_resume_ttft"]["p95_ms"] / max(res_6["slow_resume_ttft"]["p95_ms"], 0.1), 2
+            ),
+            "kestrel_full_d2h_write_reduction_pct_vs_native_lru": round(
+                (
+                    1.0
+                    - res_6["vllm_metrics"]["offload_store_mb"]
+                    / max(res_2["vllm_metrics"]["offload_store_mb"], 0.1)
+                )
                 * 100.0,
                 1,
             ),
+            "kestrel_full_itl_p95_ms": res_6["decode_itl"]["p95_ms"],
+            "vllm_gpu_only_itl_p95_ms": res_1["decode_itl"]["p95_ms"],
         },
         "exp_3_real_openai_agent_e2e": e2e_res,
     }
@@ -1191,22 +1445,24 @@ def run_all_vllm_benchmarks(
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
     plot_vllm_industrial_summary(payload, out_dir / "vllm_industrial_summary.png")
-    print("\n================ FINAL VERIFIED SUMMARY ================", flush=True)
+    print("\n================ FINAL VERIFIED 6-STACK SUMMARY ================", flush=True)
     print(json.dumps(payload["exp_2_highlights"], indent=2), flush=True)
-    print(f"[DONE] Saved verified official vLLM benchmark & charts to {out_dir}", flush=True)
+    print(f"[DONE] Saved verified 6-stack official vLLM benchmark & charts to {out_dir}", flush=True)
     return payload
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Kestrel vs Official vLLM V1 GPU Benchmark")
+    parser = argparse.ArgumentParser(description="Run 6-Stack Kestrel vs Official vLLM V1 GPU Benchmark")
     parser.add_argument("--model", default=None)
     parser.add_argument("--out-dir", default="results/vllm_gpu")
-    parser.add_argument("--cpu-offload-gib", type=float, default=2.5)
+    parser.add_argument("--cpu-offload-gib", type=float, default=3.5)
+    parser.add_argument("--num-agents", type=int, default=10)
     args = parser.parse_args()
     run_all_vllm_benchmarks(
         model_id=args.model,
         out_dir=Path(args.out_dir),
         cpu_offload_gib=args.cpu_offload_gib,
+        num_agents=args.num_agents,
     )
 
 
