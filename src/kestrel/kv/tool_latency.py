@@ -64,6 +64,11 @@ class ToolLatencyEstimator:
             self._ewma[tool_name] = expected_rtt_ms
             self._counts[tool_name] = 0
 
+    def has_profile(self, tool_name: str) -> bool:
+        """Return True if at least one observation or explicit prior exists for ``tool_name``."""
+        buf = self._samples.get(tool_name)
+        return bool(buf)
+
     def observe(self, tool_name: str, rtt_ms: float) -> None:
         """Record a completed tool call duration in milliseconds."""
         val = max(1.0, float(rtt_ms))

@@ -67,6 +67,8 @@ class KestrelProxyConfig:
     # Bound concurrent background pre-warm requests so they never saturate foreground traffic
     max_concurrent_prefetches: int = 4
     prefetch_priority: int = 10
+    # Reclaim abandoned/crashed agent sessions idle longer than this TTL (prevents _sessions leak)
+    session_idle_ttl_s: float = 600.0
     upstream_timeout_s: float = 300.0
 
 
@@ -84,19 +86,32 @@ class _AgentSession:
     turns_seen: int = 0
 
 
+def _has_explicit_session_header(headers: dict[str, str] | Any | None) -> bool:
+    if headers is None:
+        return False
+    val = headers.get("x-kestrel-session-id") or headers.get("X-Kestrel-Session-Id")
+    return bool(val and str(val).strip())
+
+
 def derive_session_id(
     body: dict[str, Any],
     headers: dict[str, str] | Any | None = None,
 ) -> str:
-    """Derive a stable multi-turn session ID without requiring custom client headers."""
+    """Derive a stable multi-turn session ID without requiring custom client headers.
+
+    Hashes the **full** first system message (if any) and **full** first user message
+    incrementally via BLAKE2b so long (>4K char) repo prompts sharing a common boilerplate
+    prefix never collide.
+    """
     if headers is not None:
         explicit = headers.get("x-kestrel-session-id") or headers.get("X-Kestrel-Session-Id")
         if explicit:
             return str(explicit).strip()[:128]
     messages = body.get("messages")
     if isinstance(messages, list) and messages:
-        # Hash the first system message (if any) + first user message -> constant across all turns!
-        anchor: list[tuple[str, str]] = []
+        hasher = hashlib.blake2b(digest_size=12)
+        anchored = False
+        saw_system = False
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -104,14 +119,19 @@ def derive_session_id(
             content = msg.get("content", "")
             if not isinstance(content, str):
                 content = json.dumps(content, sort_keys=True, ensure_ascii=False)
-            if role == "system" and not any(r == "system" for r, _ in anchor):
-                anchor.append((role, content[:2048]))
+            if role == "system" and not saw_system:
+                saw_system = True
+                anchored = True
+                hasher.update(b"system\x00")
+                hasher.update(content.encode("utf-8"))
+                hasher.update(b"\x1e")
             elif role == "user":
-                anchor.append((role, content[:4096]))
+                anchored = True
+                hasher.update(b"user\x00")
+                hasher.update(content.encode("utf-8"))
                 break
-        if anchor:
-            raw = json.dumps(anchor, ensure_ascii=False).encode("utf-8")
-            return f"sess-{hashlib.blake2b(raw, digest_size=8).hexdigest()}"
+        if anchored:
+            return f"sess-{hasher.hexdigest()}"
     user_field = body.get("user")
     if isinstance(user_field, str) and user_field.strip():
         return f"user-{user_field.strip()[:64]}"
@@ -171,6 +191,8 @@ class KestrelVLLMProxy:
         self.prefetches_cancelled_early: int = 0
         self.resumes_after_prefetch_ready: int = 0
         self.sessions_released: int = 0
+        self.stale_sessions_swept: int = 0
+        self.client_disconnects: int = 0
 
     async def aclose(self) -> None:
         for sess in self._sessions.values():
@@ -179,16 +201,57 @@ class KestrelVLLMProxy:
         if self._owns_client:
             await self.client.aclose()
 
-    def _is_agent_request(self, body: dict[str, Any], session_id: str) -> bool:
+    def _sweep_stale_sessions(
+        self,
+        now: float,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> int:
+        """Evict idle/abandoned sessions past ``session_idle_ttl_s`` to prevent memory leaks."""
+        ttl = self.config.session_idle_ttl_s
+        if ttl <= 0.0 or not self._sessions:
+            return 0
+        stale_ids = [
+            sid
+            for sid, sess in self._sessions.items()
+            if sid != exclude_session_id and (now - sess.last_active_mono) > ttl
+        ]
+        for sid in stale_ids:
+            sess = self._sessions.pop(sid, None)
+            if sess is None:
+                continue
+            if sess.prefetch_task is not None and not sess.prefetch_task.done():
+                sess.prefetch_task.cancel()
+            self._pending_releases.append(sid)
+            self.stale_sessions_swept += 1
+        return len(stale_ids)
+
+    def _is_agent_request(
+        self,
+        body: dict[str, Any],
+        session_id: str,
+        headers: Any | None = None,
+    ) -> bool:
         if session_id in self._sessions:
+            return True
+        if _has_explicit_session_header(headers):
             return True
         if body.get("tools"):
             return True
         messages = body.get("messages")
         if isinstance(messages, list):
+            has_assistant = False
             for m in messages:
-                if isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls")):
+                if not isinstance(m, dict):
+                    continue
+                role = m.get("role")
+                if role == "tool" or m.get("tool_calls"):
                     return True
+                if role == "assistant":
+                    has_assistant = True
+            # Multi-turn conversations (e.g. text-only ReAct / coding chat) must not be gated as ephemeral
+            if has_assistant and len(messages) >= 3:
+                return True
         return False
 
     def _predict_lease_ttl_s(self, tool_names: list[str] | None = None) -> float:
@@ -211,6 +274,7 @@ class KestrelVLLMProxy:
         self.total_requests += 1
         session_id = derive_session_id(body, headers)
         now = time.monotonic()
+        self._sweep_stale_sessions(now, exclude_session_id=session_id)
 
         # Check if this request resumes an agent session that was paused waiting on a tool!
         sess = self._sessions.get(session_id)
@@ -230,7 +294,7 @@ class KestrelVLLMProxy:
             sess.prefetch_fired = False
             sess.prefetch_completed = False
 
-        is_agent = self._is_agent_request(body, session_id)
+        is_agent = self._is_agent_request(body, session_id, headers)
         upstream = dict(body)
         kv_params = dict(upstream.get("kv_transfer_params") or {})
 
@@ -311,9 +375,14 @@ class KestrelVLLMProxy:
         if _estimate_messages_chars(warm_messages) < self.config.min_prefetch_chars:
             return
 
-        # Pick slowest called tool's predicted p50 RTT (parallel tool calls join on the slowest!)
+        # Pick slowest profiled tool's predicted p50 RTT (parallel tool calls join on the slowest!).
+        # Cold-start guard: if no tool in this pause has any observed sample or explicit prior yet,
+        # rely on CPU lease protection first and observe its true RTT instead of guessing prematurely.
+        profiled_tools = [t for t in sess.pending_tools if self.latency.has_profile(t)]
+        if not profiled_tools:
+            return
         pred_p50_ms = 0.0
-        for tname in sess.pending_tools:
+        for tname in profiled_tools:
             st = self.latency.stats(tname)
             pred_p50_ms = max(pred_p50_ms, st.p50_ms)
 
@@ -378,6 +447,8 @@ class KestrelVLLMProxy:
         self,
         body: dict[str, Any],
         headers: Any | None = None,
+        *,
+        request: Request | None = None,
     ) -> Response:
         upstream_body, session_id, is_agent = self._prepare_upstream_body(body, headers)
         is_stream = bool(upstream_body.get("stream", False))
@@ -414,17 +485,35 @@ class KestrelVLLMProxy:
                 media_type=resp.headers.get("content-type", "application/json"),
             )
 
+        # Open upstream stream BEFORE returning StreamingResponse so non-200 HTTP errors
+        # (400 / 422 / 500 / 503) propagate cleanly with their exact upstream status & body!
+        req = self.client.build_request("POST", "/v1/chat/completions", json=upstream_body)
+        resp = await self.client.send(req, stream=True)
+        if resp.status_code != 200:
+            try:
+                err_content = await resp.aread()
+            finally:
+                await resp.aclose()
+            return Response(
+                content=err_content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+
         # Streaming SSE passthrough with zero-buffering chunk yield + incremental tool_calls sniff
         async def _stream_passthrough() -> AsyncIterator[bytes]:
             finish_reason: str | None = None
             content_parts: list[str] = []
             tool_calls_by_idx: dict[int, dict[str, Any]] = {}
             buf = ""
+            disconnected = False
 
-            async with self.client.stream(
-                "POST", "/v1/chat/completions", json=upstream_body
-            ) as resp:
+            try:
                 async for raw_chunk in resp.aiter_bytes():
+                    if request is not None and await request.is_disconnected():
+                        disconnected = True
+                        self.client_disconnects += 1
+                        break
                     yield raw_chunk
                     try:
                         buf += raw_chunk.decode("utf-8", errors="ignore")
@@ -465,6 +554,11 @@ class KestrelVLLMProxy:
                                     entry["function"]["arguments"] += str(fn["arguments"])
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                         logger.debug("Skipping malformed SSE chunk inspection: %s", exc)
+            finally:
+                await resp.aclose()
+
+            if disconnected and finish_reason is None:
+                return
 
             ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
             tool_names = [
@@ -486,7 +580,11 @@ class KestrelVLLMProxy:
                 tool_names=tool_names,
             )
 
-        return StreamingResponse(_stream_passthrough(), media_type="text/event-stream")
+        return StreamingResponse(
+            _stream_passthrough(),
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/event-stream"),
+        )
 
     def stats_snapshot(self) -> dict[str, Any]:
         return {
@@ -507,8 +605,73 @@ class KestrelVLLMProxy:
             "prefetches_cancelled_early": self.prefetches_cancelled_early,
             "resumes_after_prefetch_ready": self.resumes_after_prefetch_ready,
             "sessions_released": self.sessions_released,
+            "stale_sessions_swept": self.stale_sessions_swept,
+            "client_disconnects": self.client_disconnects,
             "tool_latency_profiles": self.latency.snapshot(),
         }
+
+    def render_prometheus_metrics(self) -> str:
+        """Render Prometheus exposition format (0.0.4) for production observability."""
+        lines = [
+            "# HELP kestrel_proxy_requests_total Total OpenAI chat completion requests handled by Kestrel Proxy.",
+            "# TYPE kestrel_proxy_requests_total counter",
+            f'kestrel_proxy_requests_total{{tier="agent"}} {self.agent_requests}',
+            f'kestrel_proxy_requests_total{{tier="ephemeral"}} {self.ephemeral_requests}',
+            "# HELP kestrel_proxy_ephemeral_offloads_gated_total Ephemeral requests gated with max_offload_tokens=0.",
+            "# TYPE kestrel_proxy_ephemeral_offloads_gated_total counter",
+            f"kestrel_proxy_ephemeral_offloads_gated_total {self.ephemeral_offloads_gated}",
+            "# HELP kestrel_proxy_active_sessions Current tracked active multi-turn agent sessions.",
+            "# TYPE kestrel_proxy_active_sessions gauge",
+            f"kestrel_proxy_active_sessions {len(self._sessions)}",
+            "# HELP kestrel_proxy_waiting_tool_sessions Current agent sessions paused awaiting tool outputs.",
+            "# TYPE kestrel_proxy_waiting_tool_sessions gauge",
+            f"kestrel_proxy_waiting_tool_sessions {sum(1 for s in self._sessions.values() if s.waiting_tool)}",
+            "# HELP kestrel_proxy_tool_pauses_detected_total Total tool_calls pauses detected.",
+            "# TYPE kestrel_proxy_tool_pauses_detected_total counter",
+            f"kestrel_proxy_tool_pauses_detected_total {self.tool_pauses_detected}",
+            "# HELP kestrel_proxy_prefetches_scheduled_total Predictive GPU pre-warms scheduled.",
+            "# TYPE kestrel_proxy_prefetches_scheduled_total counter",
+            f"kestrel_proxy_prefetches_scheduled_total {self.prefetches_scheduled}",
+            "# HELP kestrel_proxy_prefetches_fired_total Predictive GPU pre-warms sent to vLLM.",
+            "# TYPE kestrel_proxy_prefetches_fired_total counter",
+            f"kestrel_proxy_prefetches_fired_total {self.prefetches_fired}",
+            "# HELP kestrel_proxy_prefetches_completed_total Predictive GPU pre-warms succeeded.",
+            "# TYPE kestrel_proxy_prefetches_completed_total counter",
+            f"kestrel_proxy_prefetches_completed_total {self.prefetches_completed}",
+            "# HELP kestrel_proxy_prefetches_failed_total Predictive GPU pre-warms failed.",
+            "# TYPE kestrel_proxy_prefetches_failed_total counter",
+            f"kestrel_proxy_prefetches_failed_total {self.prefetches_failed}",
+            "# HELP kestrel_proxy_prefetches_cancelled_early_total Scheduled pre-warms cancelled on early tool return.",
+            "# TYPE kestrel_proxy_prefetches_cancelled_early_total counter",
+            f"kestrel_proxy_prefetches_cancelled_early_total {self.prefetches_cancelled_early}",
+            "# HELP kestrel_proxy_resumes_after_prefetch_ready_total Agent resumes hitting a completed pre-warm.",
+            "# TYPE kestrel_proxy_resumes_after_prefetch_ready_total counter",
+            f"kestrel_proxy_resumes_after_prefetch_ready_total {self.resumes_after_prefetch_ready}",
+            "# HELP kestrel_proxy_sessions_released_total Completed agent sessions queued for CPU lease release.",
+            "# TYPE kestrel_proxy_sessions_released_total counter",
+            f"kestrel_proxy_sessions_released_total {self.sessions_released}",
+            "# HELP kestrel_proxy_stale_sessions_swept_total Idle/abandoned agent sessions reclaimed by TTL sweep.",
+            "# TYPE kestrel_proxy_stale_sessions_swept_total counter",
+            f"kestrel_proxy_stale_sessions_swept_total {self.stale_sessions_swept}",
+            "# HELP kestrel_proxy_client_disconnects_total Streaming SSE requests aborted by client disconnect.",
+            "# TYPE kestrel_proxy_client_disconnects_total counter",
+            f"kestrel_proxy_client_disconnects_total {self.client_disconnects}",
+        ]
+        profiles = self.latency.snapshot()
+        if profiles:
+            lines.extend(
+                [
+                    "# HELP kestrel_proxy_tool_rtt_p50_ms Online empirical p50 tool RTT in milliseconds.",
+                    "# TYPE kestrel_proxy_tool_rtt_p50_ms gauge",
+                    "# HELP kestrel_proxy_tool_rtt_p90_ms Online empirical p90 tool RTT in milliseconds.",
+                    "# TYPE kestrel_proxy_tool_rtt_p90_ms gauge",
+                ]
+            )
+            for tname, st in profiles.items():
+                safe_name = tname.replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(f'kestrel_proxy_tool_rtt_p50_ms{{tool="{safe_name}"}} {st["p50_ms"]}')
+                lines.append(f'kestrel_proxy_tool_rtt_p90_ms{{tool="{safe_name}"}} {st["p90_ms"]}')
+        return "\n".join(lines) + "\n"
 
 
 def create_proxy_app(
@@ -551,6 +714,13 @@ def create_proxy_app(
     async def kestrel_stats() -> dict[str, Any]:
         return kproxy.stats_snapshot()
 
+    @app.get("/metrics")
+    async def prometheus_metrics() -> Response:
+        return Response(
+            content=kproxy.render_prometheus_metrics(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
     @app.get("/v1/models")
     async def list_models() -> Response:
         r = await kproxy.client.get("/v1/models")
@@ -563,6 +733,6 @@ def create_proxy_app(
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
         body = await request.json()
-        return await kproxy.handle_chat_completions(body, request.headers)
+        return await kproxy.handle_chat_completions(body, request.headers, request=request)
 
     return app

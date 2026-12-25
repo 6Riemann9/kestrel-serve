@@ -112,10 +112,19 @@ class KestrelToolAwarePolicy(CachePolicy):
       - Prefix-aware ordering within each tier: when a request finishes, keys are touched in
         reverse prefix order (tail -> head) so shallow/shared prefix blocks stay warmer than
         deep private suffix blocks.
+      - Anti-starvation Class 2 quota (``max_leased_ratio``, default 0.85): when leased chunks
+        exceed the quota and Class 0 is exhausted, excess Class 2 chunks yield in Earliest
+        Deadline First (EDF) order before starving Class 1 normal traffic.
     """
 
-    def __init__(self, cache_capacity: int) -> None:
+    def __init__(
+        self,
+        cache_capacity: int,
+        *,
+        max_leased_ratio: float = 0.85,
+    ) -> None:
         super().__init__(cache_capacity)
+        self.max_leased_ratio = min(max(float(max_leased_ratio), 0.1), 1.0)
         self.chunks: dict[OffloadKey, ChunkStatus] = {}
         # key -> current bucket class (0, 1, 2) ONLY while chunk is evictable (ref_cnt == 0)
         self._evictable_class: dict[OffloadKey, int] = {}
@@ -137,6 +146,7 @@ class KestrelToolAwarePolicy(CachePolicy):
 
         # Telemetry counters (for verification / diagnostics)
         self.evictions_by_class: list[int] = [0, 0, 0]
+        self.quota_evictions: int = 0
         self.sessions_released: int = 0
         self.leases_expired: int = 0
 
@@ -313,6 +323,33 @@ class KestrelToolAwarePolicy(CachePolicy):
             if key in self.chunks:
                 self._rebalance_if_evictable(key, move_to_end=True)
 
+    def _key_max_expiry(self, key: OffloadKey) -> float:
+        """Return latest active lease expiry for EDF ordering (native retained chunks = +inf)."""
+        chunk = self.chunks.get(key)
+        if chunk is not None and chunk.retained:
+            return float("inf")
+        sids = self._key_sessions.get(key)
+        if not sids:
+            return 0.0
+        best = 0.0
+        for sid in sids:
+            best = max(best, self._session_expiry.get(sid, 0.0))
+        return best
+
+    def _ordered_leased_candidates(
+        self, protected: set[OffloadKey], already: set[OffloadKey]
+    ) -> list[OffloadKey]:
+        """Order evictable Class 2 keys by Earliest Deadline First (tie-broken by bucket LRU)."""
+        bucket = self._buckets[_CLASS_LEASED]
+        scored: list[tuple[float, int, OffloadKey]] = []
+        for pos, key in enumerate(bucket):
+            if key in protected or key in already:
+                continue
+            assert self.chunks[key].ref_cnt == 0
+            scored.append((self._key_max_expiry(key), pos, key))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in scored]
+
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
@@ -320,27 +357,61 @@ class KestrelToolAwarePolicy(CachePolicy):
             return []
         self._sweep_expired()
 
-        selected: list[tuple[int, OffloadKey]] = []
-        # Strictly drain Class 0 (ephemeral/completed) -> Class 1 (normal/expired) -> Class 2 (active lease fallback)
-        for cls_idx in (_CLASS_EPHEMERAL, _CLASS_NORMAL, _CLASS_LEASED):
+        selected: list[tuple[int, OffloadKey, bool]] = []
+        selected_keys: set[OffloadKey] = set()
+
+        def _drain_bucket(cls_idx: int, limit: int) -> None:
+            if limit <= 0:
+                return
             bucket = self._buckets[cls_idx]
             if not bucket:
-                continue
+                return
+            taken = 0
             for key in bucket:
-                if key in protected:
+                if key in protected or key in selected_keys:
                     continue
                 assert self.chunks[key].ref_cnt == 0
-                selected.append((cls_idx, key))
-                if len(selected) == n:
+                selected.append((cls_idx, key, False))
+                selected_keys.add(key)
+                taken += 1
+                if taken >= limit or len(selected) >= n:
                     break
-            if len(selected) == n:
-                break
+
+        # 1. Always drain Class 0 (ephemeral / completed dead sessions) first.
+        _drain_bucket(_CLASS_EPHEMERAL, n - len(selected))
+
+        # 2. Anti-starvation quota on Class 2: if leased chunks exceed max_leased_ratio of
+        #    cache capacity (and capacity allows reserving headroom), shed excess Class 2
+        #    chunks in Earliest-Deadline-First order before starving Class 1 normal traffic.
+        if len(selected) < n and self.cache_capacity > 1 and self._buckets[_CLASS_LEASED]:
+            leased_cap = max(1, int(self.cache_capacity * self.max_leased_ratio))
+            total_leased = sum(
+                1 for k in self.chunks if self._effective_class(k) == _CLASS_LEASED
+            )
+            excess = total_leased - leased_cap
+            if excess > 0:
+                quota_take = min(excess, n - len(selected))
+                edf_keys = self._ordered_leased_candidates(protected, selected_keys)
+                for key in edf_keys[:quota_take]:
+                    selected.append((_CLASS_LEASED, key, True))
+                    selected_keys.add(key)
+
+        # 3. Drain Class 1 (normal / expired-lease LRU).
+        if len(selected) < n:
+            _drain_bucket(_CLASS_NORMAL, n - len(selected))
+
+        # 4. Fallback: drain remaining Class 2 in Earliest-Deadline-First (EDF) order.
+        if len(selected) < n and self._buckets[_CLASS_LEASED]:
+            edf_keys = self._ordered_leased_candidates(protected, selected_keys)
+            for key in edf_keys[: n - len(selected)]:
+                selected.append((_CLASS_LEASED, key, False))
+                selected_keys.add(key)
 
         if len(selected) < n:
             return None
 
         evicted: list[tuple[OffloadKey, ChunkStatus]] = []
-        for cls_idx, key in selected:
+        for cls_idx, key, is_quota in selected:
             chunk = self.chunks.pop(key)
             self._evictable_class.pop(key, None)
             self._buckets[cls_idx].pop(key, None)
@@ -352,6 +423,8 @@ class KestrelToolAwarePolicy(CachePolicy):
                     if skeys is not None:
                         skeys.discard(key)
             self.evictions_by_class[cls_idx] += 1
+            if is_quota:
+                self.quota_evictions += 1
             evicted.append((key, chunk))
         return evicted
 

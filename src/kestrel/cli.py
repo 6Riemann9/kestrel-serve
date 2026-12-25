@@ -1,4 +1,4 @@
-"""Kestrel command-line interface (`kestrel serve`, `kestrel bench`, `kestrel demo`)."""
+"""Kestrel command-line interface: Production vLLM V1 proxy (`kestrel proxy`) & reference tools."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def _cmd_proxy(args: argparse.Namespace) -> None:
         min_prefetch_rtt_ms=args.min_prefetch_rtt_ms,
         min_prefetch_chars=args.min_prefetch_chars,
         default_lease_ttl_s=args.default_lease_ttl_s,
+        session_idle_ttl_s=args.session_idle_ttl_s,
     )
     app = create_proxy_app(cfg)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -84,7 +85,7 @@ def main() -> None:
 
     p_proxy = sub.add_parser(
         "proxy",
-        help="Start transparent OpenAI-compatible Tool-RTT Agent Proxy in front of official vLLM V1",
+        help="[Production vLLM V1] Transparent OpenAI Tool-RTT Agent Proxy in front of official vllm serve",
     )
     p_proxy.add_argument("--host", default="127.0.0.1")
     p_proxy.add_argument("--port", type=int, default=8080)
@@ -93,11 +94,15 @@ def main() -> None:
     p_proxy.add_argument("--min-prefetch-rtt-ms", type=float, default=350.0)
     p_proxy.add_argument("--min-prefetch-chars", type=int, default=4000)
     p_proxy.add_argument("--default-lease-ttl-s", type=float, default=30.0)
+    p_proxy.add_argument("--session-idle-ttl-s", type=float, default=600.0)
     p_proxy.add_argument("--no-prefetch", action="store_true")
     p_proxy.add_argument("--no-ephemeral-gate", action="store_true")
     p_proxy.set_defaults(func=_cmd_proxy)
 
-    p_serve = sub.add_parser("serve", help="Start Kestrel FastAPI server & Telemetry Control Room")
+    p_serve = sub.add_parser(
+        "serve",
+        help="[Research/Reference] Standalone HF/Sim FastAPI server & Telemetry Control Room",
+    )
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
     p_serve.add_argument("--backend", choices=["sim", "hf"], default="sim")
@@ -115,14 +120,20 @@ def main() -> None:
     )
     p_serve.set_defaults(func=_cmd_serve)
 
-    p_bench = sub.add_parser("bench", help="Run 5-Policy Ablation Matrix benchmark")
+    p_bench = sub.add_parser(
+        "bench",
+        help="[Research/Reference] Run standalone 5-Policy discrete-event ablation matrix",
+    )
     p_bench.add_argument("--scale", choices=["fast", "standard"], default="standard")
     p_bench.add_argument("--hardware", default="colab-t4-qwen7b")
     p_bench.add_argument("--hbm-blocks", type=int, default=640)
     p_bench.add_argument("--host-blocks", type=int, default=4096)
     p_bench.set_defaults(func=_cmd_bench)
 
-    p_demo = sub.add_parser("demo", help="Run interactive CLI walkthrough of ReAct, DAG, and BoN Pruning")
+    p_demo = sub.add_parser(
+        "demo",
+        help="[Research/Reference] Run standalone CLI walkthrough of ReAct, DAG, and BoN Pruning",
+    )
     p_demo.set_defaults(func=_cmd_demo)
 
     args = parser.parse_args()

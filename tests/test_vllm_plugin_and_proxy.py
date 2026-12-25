@@ -284,3 +284,228 @@ async def test_kestrel_proxy_transparent_tool_calls_prefetch_and_release():
         assert agent_sid in recorded_upstream[-1]["kv_transfer_params"]["kestrel_release_sessions"]
 
     await proxy.aclose()
+
+
+def test_kestrel_policy_class2_anti_starvation_quota_and_edf_eviction():
+    """Verify Class 2 >85% quota sheds excess in EDF order without starving Class 1 normal traffic."""
+    # capacity=10, max_leased_ratio=0.80 -> leased_cap=8 (guarantees >=2 slots headroom for Class 1)
+    policy = KestrelToolAwarePolicy(cache_capacity=10, max_leased_ratio=0.80)
+
+    # Insert 2 normal (Class 1) chunks
+    norm_ctx = _FakeReqContext(req_id="req-norm")
+    _insert_ready(policy, "norm-0", 0, norm_ctx)
+    _insert_ready(policy, "norm-1", 1, norm_ctx)
+
+    # Insert 10 leased (Class 2) chunks with staggered TTLs:
+    # soonest-expiring are "leased-0" (2s), "leased-1" (4s), then longer ones (20s..100s)
+    ttls = [60.0, 2.0, 80.0, 4.0, 40.0, 50.0, 70.0, 90.0, 100.0, 110.0]
+    for idx, ttl in enumerate(ttls):
+        ctx = _FakeReqContext(
+            req_id=f"req-l-{idx}",
+            kv_transfer_params={
+                "kestrel_session_id": f"sess-{idx}",
+                "kestrel_tier": "agent_lease",
+                "kestrel_lease_ttl_s": ttl,
+            },
+        )
+        _insert_ready(policy, f"leased-{idx}", 10 + idx, ctx)
+
+    # Class 2 holds 10 > cap(8) -> excess=2. Requesting evict(2) MUST shed the 2 soonest-expiring
+    # leased chunks (leased-1 @ 2s, leased-3 @ 4s) via EDF and keep BOTH normal chunks intact!
+    evicted = policy.evict(2, protected=set())
+    assert evicted is not None
+    assert [k for k, _ in evicted] == ["leased-1", "leased-3"]
+    assert policy.quota_evictions == 2
+    assert policy.get("norm-0") is not None
+    assert policy.get("norm-1") is not None
+
+    # Now Class 2 is at 8 <= cap(8). Next evict(2) drains Class 1 normal chunks.
+    evicted_norm = policy.evict(2, protected=set())
+    assert evicted_norm is not None
+    assert {k for k, _ in evicted_norm} == {"norm-0", "norm-1"}
+
+    # Fallback eviction when only Class 2 remains MUST still follow EDF (leased-4 @ 40s first!).
+    evicted_fb = policy.evict(1, protected=set())
+    assert evicted_fb is not None
+    assert [k for k, _ in evicted_fb] == ["leased-4"]
+
+
+@pytest.mark.asyncio
+async def test_kestrel_proxy_sse_error_passthrough_and_prometheus_metrics():
+    """Verify streaming SSE propagates non-200 HTTP errors cleanly and /metrics exposes Prometheus."""
+    from kestrel.proxy.server import derive_session_id
+
+    def _error_or_ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str((body.get("messages") or [{}])[-1].get("content", ""))
+        if "TRIGGER_400" in prompt:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "context_length_exceeded", "type": "BadRequestError"}},
+            )
+        if "TRIGGER_503" in prompt:
+            return httpx.Response(503, json={"error": {"message": "engine_overloaded"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-ok",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    transport = httpx.MockTransport(_error_or_ok_handler)
+    async_client = httpx.AsyncClient(base_url="http://mock-vllm", transport=transport)
+    proxy = KestrelVLLMProxy(KestrelProxyConfig(vllm_base_url="http://mock-vllm"), http_client=async_client)
+    app = create_proxy_app(proxy=proxy)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://kestrel-proxy"
+    ) as client:
+        # 1) Streaming request receiving upstream 400 MUST return HTTP 400 JSON (NOT 200 SSE!)
+        r400 = await client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen", "stream": True, "messages": [{"role": "user", "content": "TRIGGER_400"}]},
+        )
+        assert r400.status_code == 400
+        assert "context_length_exceeded" in r400.text
+
+        # 2) Streaming request receiving upstream 503 MUST return HTTP 503
+        r503 = await client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen", "stream": True, "messages": [{"role": "user", "content": "TRIGGER_503"}]},
+        )
+        assert r503.status_code == 503
+
+        # 3) Prometheus /metrics endpoint
+        proxy.latency.observe("web_search", 1450.0)
+        rm = await client.get("/metrics")
+        assert rm.status_code == 200
+        assert "text/plain" in rm.headers.get("content-type", "")
+        assert 'kestrel_proxy_requests_total{tier="ephemeral"}' in rm.text
+        assert 'kestrel_proxy_tool_rtt_p50_ms{tool="web_search"} 1450.0' in rm.text
+
+    # 4) Full-prefix hashing: >4K prompts sharing identical 5K boilerplate must NOT collide!
+    shared_boiler = "A" * 5000
+    sid_a = derive_session_id({"messages": [{"role": "user", "content": shared_boiler + "repo_alpha"}]})
+    sid_b = derive_session_id({"messages": [{"role": "user", "content": shared_boiler + "repo_beta"}]})
+    assert sid_a != sid_b
+
+    await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_kestrel_proxy_zombie_ttl_multiturn_protection_and_zero_prior_learning():
+    """Verify idle session TTL sweep, non-tools multi-turn protection, and zero-prior online prefetch."""
+    recorded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(request.content.decode("utf-8"))
+        recorded.append(body)
+        kvp = body.get("kv_transfer_params") or {}
+        if kvp.get("kestrel_is_prefetch"):
+            return httpx.Response(
+                200,
+                json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "."}, "finish_reason": "length"}]},
+            )
+        msgs = body.get("messages") or []
+        tool_rounds = sum(1 for m in msgs if m.get("role") == "tool")
+        if body.get("tools") and tool_rounds < 2:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_{tool_rounds}",
+                                        "type": "function",
+                                        "function": {"name": "cold_tool", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]},
+        )
+
+    transport = httpx.MockTransport(_handler)
+    async_client = httpx.AsyncClient(base_url="http://mock-vllm", transport=transport)
+    cfg = KestrelProxyConfig(
+        vllm_base_url="http://mock-vllm",
+        enable_predictive_prefetch=True,
+        gate_ephemeral_offload=True,
+        prefetch_lead_ms=100.0,
+        min_prefetch_rtt_ms=120.0,
+        min_prefetch_chars=20,
+        session_idle_ttl_s=0.25,
+    )
+    # Note: ZERO seed_prior calls — pure online cold-start learning!
+    proxy = KestrelVLLMProxy(cfg, http_client=async_client)
+    app = create_proxy_app(proxy=proxy)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://kestrel-proxy"
+    ) as client:
+        # 1) Plain multi-turn chat WITHOUT OpenAI `tools` must NOT be gated as ephemeral!
+        await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen",
+                "messages": [
+                    {"role": "system", "content": "You are a tutor."},
+                    {"role": "user", "content": "Explain KV cache."},
+                    {"role": "assistant", "content": "KV cache stores key/value tensors."},
+                    {"role": "user", "content": "How does offloading work?"},
+                ],
+            },
+        )
+        assert recorded[-1]["kv_transfer_params"]["kestrel_tier"] == "agent_lease"
+        assert "max_offload_tokens" not in recorded[-1]["kv_transfer_params"]
+
+        # 2) Zero-prior online learning across 2 tool pauses of "cold_tool":
+        #    Pause 1: cold_tool has NO prior -> skips guessing pre-warm, observes real ~180ms RTT.
+        #    Pause 2: cold_tool now has empirical sample ~180ms >= 120ms -> fires pre-warm automatically!
+        tools = [{"type": "function", "function": {"name": "cold_tool", "parameters": {}}}]
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Run cold_tool twice on this codebase."},
+        ]
+        r1 = await client.post("/v1/chat/completions", json={"model": "qwen", "messages": msgs, "tools": tools})
+        assert r1.status_code == 200
+        assert proxy.prefetches_scheduled == 0  # Cold-start guard: no blind guess on unknown tool!
+
+        await asyncio.sleep(0.18)
+        msgs.append(r1.json()["choices"][0]["message"])
+        msgs.append({"role": "tool", "tool_call_id": "call_0", "content": "ok-1"})
+        r2 = await client.post("/v1/chat/completions", json={"model": "qwen", "messages": msgs, "tools": tools})
+        assert r2.status_code == 200
+        assert proxy.latency.stats("cold_tool").sample_count == 1
+        assert proxy.prefetches_scheduled == 1  # Online-learned RTT triggered predictive pre-warm!
+
+        await asyncio.sleep(0.18)
+        assert proxy.prefetches_completed == 1
+
+        # 3) Abandon that waiting session past session_idle_ttl_s (0.25s) -> next request sweeps it!
+        abandoned_sid = recorded[-2]["kv_transfer_params"]["kestrel_session_id"]
+        await asyncio.sleep(0.28)
+        await client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen", "messages": [{"role": "user", "content": "ping"}]},
+        )
+        assert proxy.stale_sessions_swept >= 1
+        assert abandoned_sid in (recorded[-1]["kv_transfer_params"].get("kestrel_release_sessions") or [])
+
+    await proxy.aclose()
