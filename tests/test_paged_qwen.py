@@ -365,3 +365,32 @@ def test_resolve_torch_dtype_aliases_and_validation() -> None:
     assert resolve_torch_dtype("auto", cpu) == torch.float32
     with pytest.raises(ValueError):
         resolve_torch_dtype("int4_fake", cpu)
+
+
+@torch.no_grad()
+def test_paged_qwen_prefix_deltas_and_cpu_cuda_graph_graceful_noop() -> None:
+    """Verify O(|delta|) prefix hash tracking and graceful no-op CUDA Graph capture on CPU."""
+    hf_model = _build_small_qwen2(vocab_size=256, seed=131)
+    engine = KestrelPagedQwenEngine(
+        hf_model, num_hbm_blocks=6, num_host_blocks=8, block_size=8, device="cpu", dtype=torch.float32
+    )
+    assert engine.capture_decode_graphs() == []
+    assert engine.cuda_graphs_enabled is False
+
+    # Prefill 24 toks = 3 full blocks -> 3 hashes added in delta
+    engine.prefill_sequence("s1", [10 + i for i in range(24)])
+    added, removed = engine.drain_prefix_deltas()
+    assert len(added) == 3 and len(removed) == 0
+    assert added == engine.hbm_prefix_hashes()
+
+    # Release to LRU (still in HBM -> no removals yet)
+    engine.release_sequence("s1")
+    added2, removed2 = engine.drain_prefix_deltas()
+    assert len(added2) == 0 and len(removed2) == 0
+
+    # Clear prefix cache -> all 3 hashes reported in removed delta!
+    engine.clear_prefix_cache()
+    added3, removed3 = engine.drain_prefix_deltas()
+    assert len(added3) == 0 and removed3 == added
+    assert len(engine.hbm_prefix_hashes()) == 0
+    engine.verify_slot_invariants()

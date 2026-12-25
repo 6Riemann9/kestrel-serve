@@ -741,8 +741,16 @@ def paged_attention_decode(
     scale: float | None = None,
     use_triton: bool = True,
     max_ctx_len: int | None = None,
+    force_num_splits: int | None = None,
+    static_mid_o: torch.Tensor | None = None,
+    static_mid_lse: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Single-token-per-sequence PagedAttention decode reading directly from ``k_cache`` / ``v_cache``."""
+    """Single-token-per-sequence PagedAttention decode reading directly from ``k_cache`` / ``v_cache``.
+
+    Supports CUDA Graph capture when ``force_num_splits`` and pre-allocated ``static_mid_o`` /
+    ``static_mid_lse`` scratch buffers are provided (zero dynamic allocation and static control flow).
+    """
     num_seqs, num_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     block_size = k_cache.shape[2]
@@ -752,7 +760,7 @@ def paged_attention_decode(
 
     with _prof_ctx("kestrel_paged_attn_decode"):
         if use_triton and HAS_TRITON and q.is_cuda and k_cache.is_cuda and (block_size & (block_size - 1) == 0):
-            out = torch.empty_like(q)
+            out_buf = out if out is not None else torch.empty_like(q)
             block_d = max(16, _next_pow2(head_dim))
             resolved_max_ctx = (
                 max_ctx_len
@@ -761,14 +769,30 @@ def paged_attention_decode(
             )
 
             # Use 2-stage FlashDecoding Split-KV whenever GPU SMs would otherwise be underutilized
-            use_splitk = (resolved_max_ctx >= 256) and (num_seqs * num_heads < 96)
+            # or when force_num_splits is set for static CUDA Graph capture.
+            use_splitk = (
+                force_num_splits is not None
+                or ((resolved_max_ctx >= 256) and (num_seqs * num_heads < 96))
+            )
             if use_splitk:
-                num_splits = 16 if resolved_max_ctx >= 1024 else 8
-                mid_o = torch.empty(
-                    (num_seqs, num_heads, num_splits, head_dim), dtype=torch.float32, device=q.device
+                num_splits = (
+                    force_num_splits
+                    if force_num_splits is not None
+                    else (16 if resolved_max_ctx >= 1024 else 8)
                 )
-                mid_lse = torch.empty(
-                    (num_seqs, num_heads, num_splits), dtype=torch.float32, device=q.device
+                mid_o = (
+                    static_mid_o
+                    if static_mid_o is not None
+                    else torch.empty(
+                        (num_seqs, num_heads, num_splits, head_dim), dtype=torch.float32, device=q.device
+                    )
+                )
+                mid_lse = (
+                    static_mid_lse
+                    if static_mid_lse is not None
+                    else torch.empty(
+                        (num_seqs, num_heads, num_splits), dtype=torch.float32, device=q.device
+                    )
                 )
                 _paged_attention_decode_splitk_stage1[(num_seqs, num_heads, num_splits)](
                     q,
@@ -808,7 +832,7 @@ def paged_attention_decode(
                 _paged_attention_decode_splitk_stage2[(num_seqs, num_heads)](
                     mid_o,
                     mid_lse,
-                    out,
+                    out_buf,
                     mid_o.stride(0),
                     mid_o.stride(1),
                     mid_o.stride(2),
@@ -816,14 +840,14 @@ def paged_attention_decode(
                     mid_lse.stride(0),
                     mid_lse.stride(1),
                     mid_lse.stride(2),
-                    out.stride(0),
-                    out.stride(1),
-                    out.stride(2),
+                    out_buf.stride(0),
+                    out_buf.stride(1),
+                    out_buf.stride(2),
                     HEAD_DIM=head_dim,
                     BLOCK_D=block_d,
                     NUM_SPLITS=num_splits,
                 )
-                return out
+                return out_buf
 
             _paged_attention_decode_kernel[(num_seqs, num_heads)](
                 q,
@@ -831,7 +855,7 @@ def paged_attention_decode(
                 v_cache,
                 block_tables,
                 context_lens,
-                out,
+                out_buf,
                 attn_scale,
                 q.stride(0),
                 q.stride(1),
@@ -846,15 +870,15 @@ def paged_attention_decode(
                 v_cache.stride(3),
                 block_tables.stride(0),
                 block_tables.stride(1),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
+                out_buf.stride(0),
+                out_buf.stride(1),
+                out_buf.stride(2),
                 GQA_GROUPS=gqa_groups,
                 BLOCK_SIZE=block_size,
                 HEAD_DIM=head_dim,
                 BLOCK_D=block_d,
             )
-            return out
+            return out_buf
 
         outputs: list[torch.Tensor] = []
         for s in range(num_seqs):
