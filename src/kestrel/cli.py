@@ -12,6 +12,22 @@ from kestrel.agent.dag_runtime import AgentClusterRuntime
 from kestrel.server.app import create_app, run_policy_ablation_matrix
 
 
+def _cmd_proxy(args: argparse.Namespace) -> None:
+    from kestrel.proxy.server import KestrelProxyConfig, create_proxy_app
+
+    cfg = KestrelProxyConfig(
+        vllm_base_url=args.vllm_url,
+        enable_predictive_prefetch=not args.no_prefetch,
+        gate_ephemeral_offload=not args.no_ephemeral_gate,
+        prefetch_lead_ms=args.prefetch_lead_ms,
+        min_prefetch_rtt_ms=args.min_prefetch_rtt_ms,
+        min_prefetch_chars=args.min_prefetch_chars,
+        default_lease_ttl_s=args.default_lease_ttl_s,
+    )
+    app = create_proxy_app(cfg)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     app = create_app(
         num_workers=args.workers,
@@ -65,6 +81,21 @@ def main() -> None:
         description="Kestrel: Tool-RTT-Aware Agentic LLM Inference Runtime",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Start transparent OpenAI-compatible Tool-RTT Agent Proxy in front of official vLLM V1",
+    )
+    p_proxy.add_argument("--host", default="127.0.0.1")
+    p_proxy.add_argument("--port", type=int, default=8080)
+    p_proxy.add_argument("--vllm-url", default="http://127.0.0.1:8000")
+    p_proxy.add_argument("--prefetch-lead-ms", type=float, default=220.0)
+    p_proxy.add_argument("--min-prefetch-rtt-ms", type=float, default=350.0)
+    p_proxy.add_argument("--min-prefetch-chars", type=int, default=4000)
+    p_proxy.add_argument("--default-lease-ttl-s", type=float, default=30.0)
+    p_proxy.add_argument("--no-prefetch", action="store_true")
+    p_proxy.add_argument("--no-ephemeral-gate", action="store_true")
+    p_proxy.set_defaults(func=_cmd_proxy)
 
     p_serve = sub.add_parser("serve", help="Start Kestrel FastAPI server & Telemetry Control Room")
     p_serve.add_argument("--host", default="127.0.0.1")
