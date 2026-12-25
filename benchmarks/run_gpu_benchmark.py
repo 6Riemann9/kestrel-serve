@@ -32,6 +32,7 @@ import json
 import math
 import random
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -467,6 +468,28 @@ def plot_gpu_benchmark_summary(results: dict[str, Any], out_png: Path) -> None:
     plt.close(fig)
 
 
+def _run_coro_sync(coro: Any) -> Any:
+    """Run an async coroutine cleanly from both normal Python scripts AND Jupyter/Colab kernels."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["result"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join()
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
 async def _run_async_concurrency_policy(
     *,
     engine: KestrelPagedQwenEngine,
@@ -781,11 +804,19 @@ def run_all_gpu_benchmarks(
         engine.release_sequence("k4k", keep_prefix_cache=False)
 
     # 3) Physical Radix Prefix Cache Hit Speedup (1024-tok shared system prompt + 64-tok user query)
+    # Warm up Split-KV incremental prefill Triton JIT before timing so we measure steady-state GPU time!
     shared_1k = all_ids[:1024]
     q_a = shared_1k + all_ids[2000:2064]
     q_b = shared_1k + all_ids[2200:2264]
+    q_w = shared_1k + all_ids[2400:2464]
+    engine.clear_prefix_cache()
+    engine.prefill_sequence("rad-w1", q_a, use_prefix_cache=True)
+    engine.prefill_sequence("rad-w2", q_w, use_prefix_cache=True)
+    engine.release_sequence("rad-w1", keep_prefix_cache=False)
+    engine.release_sequence("rad-w2", keep_prefix_cache=False)
     engine.clear_prefix_cache()
     torch.cuda.synchronize()
+
     t0 = time.perf_counter()
     engine.prefill_sequence("rad-a", q_a, use_prefix_cache=True)
     torch.cuda.synchronize()
@@ -974,7 +1005,7 @@ def run_all_gpu_benchmarks(
     engine.verify_slot_invariants()
 
     # 2-4) Real asyncio concurrent dynamic serving runs for EVICT, LRU_OFFLOAD, and KESTREL
-    evict_conc = asyncio.run(
+    evict_conc = _run_coro_sync(
         _run_async_concurrency_policy(
             engine=engine,
             adapter=adapter,
@@ -986,7 +1017,7 @@ def run_all_gpu_benchmarks(
             hardware_profile=cal_profile,
         )
     )
-    lru_conc = asyncio.run(
+    lru_conc = _run_coro_sync(
         _run_async_concurrency_policy(
             engine=engine,
             adapter=adapter,
@@ -998,7 +1029,7 @@ def run_all_gpu_benchmarks(
             hardware_profile=cal_profile,
         )
     )
-    kestrel_conc = asyncio.run(
+    kestrel_conc = _run_coro_sync(
         _run_async_concurrency_policy(
             engine=engine,
             adapter=adapter,
