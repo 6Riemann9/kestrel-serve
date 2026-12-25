@@ -398,7 +398,7 @@ async def _run_multi_tenant_workload(
                 model=model_id,
                 messages=msgs,
                 tools=tools,
-                tool_choice={"type": "function", "function": {"name": "pytest_sandbox"}},
+                tool_choice="auto",
                 temperature=0.0,
                 max_tokens=48,
                 extra_headers={"X-Kestrel-Session-Id": f"{run_tag}-agent-{idx}"},
@@ -839,8 +839,9 @@ def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None
     ax2.set_xticks(x2)
     ax2.set_xticklabels(s_labels, fontsize=8.5)
     ax2.set_ylabel("Agent Resume TTFT (ms) — Lower is Better")
+    n_ep = stacks[0]["num_ephemeral_requests"]
     ax2.set_title(
-        f"B. Multi-Tenant 6×6K Agents + 18×7.5K Ephemeral Churn\n"
+        f"B. Multi-Tenant 6×6K Agents + {n_ep}×7.7K Ephemeral Churn\n"
         f"(Full Natural {gpu_kv_k:.0f}K GPU KV · {results['cpu_offload_gib']:.1f} GiB CPU Offload Pool)",
         fontsize=10.3,
     )
@@ -876,7 +877,10 @@ def plot_vllm_industrial_summary(results: dict[str, Any], out_png: Path) -> None
     ax3.set_xticks(agent_xs)
     ax3.set_xticklabels([f"Agent {i}" for i in agent_xs], fontsize=9)
     ax3.set_ylabel("Turn 2 Resume TTFT (ms)")
-    ax3.set_title("C. Per-Agent Resume TTFT After 138K-Token Ephemeral Churn Wave", fontsize=10.3)
+    ax3.set_title(
+        f"C. Per-Agent Resume TTFT After {n_ep * 7680 // 1000}K-Token Ephemeral Churn Wave",
+        fontsize=10.3,
+    )
     ax3.grid(True, alpha=0.5)
     ax3.legend(fontsize=8.0, facecolor="#0d1117", edgecolor="#30363d")
 
@@ -949,9 +953,8 @@ def run_all_vllm_benchmarks(
     tokenizer = AutoTokenizer.from_pretrained(resolved_model)
     src_path = str((Path(__file__).resolve().parent.parent / "src").resolve())
 
-    # Pre-generate identical deterministic contexts for fair apples-to-apples comparison across stacks
+    # Pre-generate deterministic agent contexts; size ephemeral churn wave dynamically to 1.25x REAL GPU KV!
     agent_ctxs = [_make_exact_token_text(tokenizer, f"ag_{i}", 6000) for i in range(6)]
-    ephem_ctxs = [_make_exact_token_text(tokenizer, f"ep_{j}", 7680) for j in range(18)]
     cpu_bytes = int(cpu_offload_gib * (1024**3))
 
     # ------------------------------------------------------------------
@@ -972,6 +975,13 @@ def run_all_vllm_benchmarks(
     srv_a.start()
     natural_gpu_kv_tokens = srv_a.gpu_kv_tokens
     natural_gpu_kv_gib = srv_a.gpu_kv_gib
+    n_ephem = max(12, int((natural_gpu_kv_tokens * 1.25) // 7680) + 1)
+    ephem_ctxs = [_make_exact_token_text(tokenizer, f"ep_{j}", 7680) for j in range(n_ephem)]
+    print(
+        f"[WORKLOAD] 6 x 6,000-tok Agents + {n_ephem} x 7,680-tok Ephemeral Churn "
+        f"(={n_ephem * 7680:,} tok > {natural_gpu_kv_tokens:,} natural GPU KV)",
+        flush=True,
+    )
     try:
         res_a = _run_coro_sync(
             _run_multi_tenant_workload(
