@@ -1112,6 +1112,7 @@ def run_all_vllm_benchmarks(
     out_dir: Path = Path("results/vllm_gpu"),
     cpu_offload_gib: float = 3.5,
     num_agents: int = 10,
+    ephemeral_concurrency: int = 1,
 ) -> dict[str, Any]:
     """Run all 6 official vLLM V1 stacks + 4-Tier probe + real OpenAI E2E and save artifacts."""
     import vllm
@@ -1190,6 +1191,7 @@ def run_all_vllm_benchmarks(
                 ephemeral_pool=ephem_pool,
                 schedules=schedules,
                 run_tag="s1_gpu",
+                ephemeral_concurrency=ephemeral_concurrency,
             )
         )
     finally:
@@ -1220,6 +1222,7 @@ def run_all_vllm_benchmarks(
                 ephemeral_pool=ephem_pool,
                 schedules=schedules,
                 run_tag="s2_lru",
+                ephemeral_concurrency=ephemeral_concurrency,
             )
         )
     finally:
@@ -1250,6 +1253,7 @@ def run_all_vllm_benchmarks(
                 ephemeral_pool=ephem_pool,
                 schedules=schedules,
                 run_tag="s3_arc",
+                ephemeral_concurrency=ephemeral_concurrency,
             )
         )
     finally:
@@ -1281,6 +1285,7 @@ def run_all_vllm_benchmarks(
                 ephemeral_pool=ephem_pool,
                 schedules=schedules,
                 run_tag="s4_thr2",
+                ephemeral_concurrency=ephemeral_concurrency,
             )
         )
     finally:
@@ -1308,7 +1313,7 @@ def run_all_vllm_benchmarks(
                 vllm_base_url="http://127.0.0.1:8000",
                 enable_predictive_prefetch=True,
                 gate_ephemeral_offload=False,
-                prefetch_lead_ms=3000.0,
+                prefetch_lead_ms=3500.0,
                 min_prefetch_rtt_ms=1000.0,
                 default_lease_ttl_s=120.0,
                 prefetch_priority=10,
@@ -1327,6 +1332,7 @@ def run_all_vllm_benchmarks(
                     ephemeral_pool=ephem_pool,
                     schedules=schedules,
                     run_tag="s5_kestrel_nogate",
+                    ephemeral_concurrency=ephemeral_concurrency,
                     proxy_ref=proxy_5,
                 )
             )
@@ -1339,7 +1345,7 @@ def run_all_vllm_benchmarks(
                 vllm_base_url="http://127.0.0.1:8000",
                 enable_predictive_prefetch=True,
                 gate_ephemeral_offload=True,
-                prefetch_lead_ms=3000.0,
+                prefetch_lead_ms=3500.0,
                 min_prefetch_rtt_ms=1000.0,
                 default_lease_ttl_s=120.0,
                 prefetch_priority=10,
@@ -1358,6 +1364,7 @@ def run_all_vllm_benchmarks(
                     ephemeral_pool=ephem_pool,
                     schedules=schedules,
                     run_tag="s6_kestrel_full",
+                    ephemeral_concurrency=ephemeral_concurrency,
                     proxy_ref=proxy_6,
                 )
             )
@@ -1400,7 +1407,7 @@ def run_all_vllm_benchmarks(
             "num_agents": num_agents,
             "agent_prefix_tokens": 5000,
             "tool_turns_per_agent": 3,
-            "ephemeral_concurrency": 3,
+            "ephemeral_concurrency": ephemeral_concurrency,
             "ephemeral_prompt_tokens": 7680,
             "pre_seeded_priors": False,
             "schedules": schedules,
@@ -1457,12 +1464,14 @@ def main() -> None:
     parser.add_argument("--out-dir", default="results/vllm_gpu")
     parser.add_argument("--cpu-offload-gib", type=float, default=3.5)
     parser.add_argument("--num-agents", type=int, default=10)
+    parser.add_argument("--ephemeral-concurrency", type=int, default=1)
     args = parser.parse_args()
     run_all_vllm_benchmarks(
         model_id=args.model,
         out_dir=Path(args.out_dir),
         cpu_offload_gib=args.cpu_offload_gib,
         num_agents=args.num_agents,
+        ephemeral_concurrency=args.ephemeral_concurrency,
     )
 
 
