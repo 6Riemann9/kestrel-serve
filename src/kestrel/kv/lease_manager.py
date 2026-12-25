@@ -170,8 +170,10 @@ def evaluate_lease_costs(
     )
     if offload_feasible:
         host_share = private_blocks / max(host_capacity, 1)
+        # Include fixed ~3ms tier-transition control/event/rebind overhead for D2H+H2D roundtrip
         j_offload = (
-            cfg.latency_weight * t_exposed
+            3.0
+            + cfg.latency_weight * t_exposed
             + cfg.pcie_energy_weight * (2.0 * dma_ms)
             + cfg.host_opp_cost_ms_per_gb_s * host_share * (expected_rtt_ms / 1000.0)
         )

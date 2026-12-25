@@ -111,12 +111,12 @@ class LeasePolicyConfig:
     mode: LeasePolicyMode = LeasePolicyMode.KESTREL
     hbm_high_watermark: float = 0.72
     hbm_low_watermark: float = 0.45
-    # Marginal HBM opportunity cost scaling (effective ms per HBM-pool-share-second)
-    hbm_opp_cost_base_ms_per_gb_s: float = 8.0
-    hbm_opp_cost_pressure_gain: float = 110.0
-    host_opp_cost_ms_per_gb_s: float = 1.5
+    # Marginal HBM opportunity cost scaling (ms per HBM-pool-share-second, Little's Law calibrated)
+    hbm_opp_cost_base_ms_per_gb_s: float = 110.0
+    hbm_opp_cost_pressure_gain: float = 420.0
+    host_opp_cost_ms_per_gb_s: float = 4.0
     latency_weight: float = 1.0
-    pcie_energy_weight: float = 0.55
+    pcie_energy_weight: float = 0.50
     compute_weight: float = 0.65
     # Predictive prefetch triggers when elapsed >= quantile(prefetch_quantile) - T_dma
     enable_predictive_prefetch: bool = True

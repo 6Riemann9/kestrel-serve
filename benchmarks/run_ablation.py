@@ -430,21 +430,22 @@ def experiment_4_torch_microbenchmarks() -> dict[str, Any]:
         )
 
     # Zero-copy PagedAttention KV offload -> overwrite old HBM slots -> relocate -> bit-exact check
+    engine.clear_prefix_cache()
     seq_prompt = prompt_ids[:36]
     tool_delta = prompt_ids[:6]
-    engine.prefill_sequence("ref", seq_prompt)
+    engine.prefill_sequence("ref", seq_prompt, use_prefix_cache=False)
     logits_ref = engine.append_and_prefill("ref", tool_delta).clone()
-    engine.release_sequence("ref")
+    engine.release_sequence("ref", keep_prefix_cache=False)
 
-    engine.prefill_sequence("offload-test", seq_prompt)
-    engine.offload_sequence_async("offload-test")
+    engine.prefill_sequence("offload-test", seq_prompt, use_prefix_cache=False)
+    engine.offload_sequence_async("offload-test", keep_shared_prefix=False)
     engine.finish_offload_and_free_hbm("offload-test", synchronize=True)
     # Poison entire HBM pool to prove continuation truly loads from Pinned Host DRAM
     engine.offloader.hbm_pool.fill_(999.0)
     engine.prefetch_sequence_async("offload-test")
     engine.wait_prefetch_on_compute_stream("offload-test")
     logits_reloaded = engine.append_and_prefill("offload-test", tool_delta)
-    engine.release_sequence("offload-test")
+    engine.release_sequence("offload-test", keep_prefix_cache=False)
     max_abs_diff = float((logits_ref - logits_reloaded).abs().max().item())
 
     return {
@@ -459,23 +460,119 @@ def experiment_4_torch_microbenchmarks() -> dict[str, Any]:
     }
 
 
+def experiment_1b_kv_tiering_regime(hardware_name: str = "a100-80g-qwen32b") -> dict[str, Any]:
+    """Isolate pure KV Tiering (NO Jump-Forward, NO Pruning) on large-KV moderate-load agents.
+
+    Why separate from saturated Exp 1: under heavy queueing (15-25s queue wait), a 5-15ms H2D
+    saving is buried inside queueing noise. On a 32B-scale KV cache (256 KiB/tok -> ~1 GB per 4K
+    turn, ~42ms PCIe Gen4 DMA) under moderate concurrency (staggered arrivals), Lease + Predictive
+    Prefetch cleanly separates from naive LRU_OFFLOAD by pinning fast tools and hiding H2D latency.
+    """
+    rng = random.Random(314)
+    shared_sys = [100 + (i % 400) for i in range(512)]
+    jobs: list[AgentJobSpec] = []
+    # 12 multi-turn agents with 4096-tok initial contexts (256 blocks each), staggered every 350ms
+    for j in range(12):
+        priv = [10_000 + j * 4096 + i for i in range(3584)]
+        steps = [
+            AgentStepSpec(
+                prompt_delta_tokens=priv,
+                decode_tokens=32,
+                tool_name="ast_lookup",  # fast ~45ms tool -> Kestrel pins (0ms reload)
+                tool_rtt_ms=max(20.0, rng.gauss(45.0, 10.0)),
+                tool_result_tokens=[50_000 + j * 256 + i for i in range(96)],
+            ),
+            AgentStepSpec(
+                prompt_delta_tokens=[],
+                decode_tokens=32,
+                tool_name="pytest_sandbox",  # slow ~1800ms tool -> Kestrel offloads + prefetches!
+                tool_rtt_ms=max(900.0, rng.gauss(1800.0, 220.0)),
+                tool_result_tokens=[60_000 + j * 256 + i for i in range(128)],
+            ),
+            AgentStepSpec(
+                prompt_delta_tokens=[],
+                decode_tokens=32,
+                tool_name="doc_search",  # medium ~850ms tool -> Kestrel offloads + prefetches!
+                tool_rtt_ms=max(450.0, rng.gauss(850.0, 120.0)),
+                tool_result_tokens=[70_000 + j * 256 + i for i in range(96)],
+            ),
+            AgentStepSpec(
+                prompt_delta_tokens=[],
+                decode_tokens=32,
+                tool_name=None,
+                tool_rtt_ms=0.0,
+                tool_result_tokens=[],
+            ),
+        ]
+        jobs.append(
+            AgentJobSpec(
+                job_id=f"tier32b-{j:02d}",
+                workload_type="react_coding",
+                arrival_ms=j * 320.0,
+                deadline_ms=j * 320.0 + 15_000.0,
+                branches=[
+                    AgentBranchSpec(
+                        branch_id=f"tier32b-{j:02d}:main",
+                        shared_prefix_tokens=shared_sys,
+                        steps=steps,
+                    )
+                ],
+            )
+        )
+
+    # 1024 HBM blocks (~4 GB KV budget for 32B model -> holds ~4 active 4K sessions concurrently)
+    policies = [
+        ("EVICT + FCFS", LeasePolicyMode.EVICT, SchedulerPolicy.FCFS),
+        ("PIN_ALL + FCFS", LeasePolicyMode.PIN_ALL, SchedulerPolicy.FCFS),
+        ("LRU_OFFLOAD + FCFS", LeasePolicyMode.LRU_OFFLOAD, SchedulerPolicy.FCFS),
+        ("KESTREL (Lease Only)", LeasePolicyMode.KESTREL_NO_PREFETCH, SchedulerPolicy.FCFS),
+        ("KESTREL (Lease + Prefetch)", LeasePolicyMode.KESTREL, SchedulerPolicy.FCFS),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, lm, sp in policies:
+        stats = _run_single_config(
+            jobs,
+            hardware_name=hardware_name,
+            hbm_blocks=1024,
+            host_blocks=8192,
+            lease_mode=lm,
+            sched_policy=sp,
+            enable_jf=False,
+            enable_prune=False,
+        )
+        stats["label"] = label
+        rows.append(stats)
+
+    return {
+        "hardware": hardware_name,
+        "hbm_blocks": 1024,
+        "host_blocks": 8192,
+        "num_jobs": len(jobs),
+        "note": "Pure KV-tiering comparison (Jump-Forward & Branch Pruning disabled) on 32B-scale KV under moderate load",
+        "policies": rows,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Kestrel full ablation & microbenchmark suite")
     parser.add_argument("--hardware", default="colab-t4-qwen7b")
     parser.add_argument("--output", default="results/ablation_results.json")
     args = parser.parse_args()
 
-    print(f"[1/4] Running 5-Policy HBM Pressure Sweep ({args.hardware})...")
+    print(f"[1/5] Running 5-Policy HBM Pressure Sweep ({args.hardware})...")
     exp1 = experiment_1_policy_sweep(args.hardware)
-    print("[2/4] Running Incremental Component Attribution across 4 Workloads...")
+    print("[2/5] Running Pure Large-KV Tiering Regime Ablation (a100-80g-qwen32b, moderate load)...")
+    exp1b = experiment_1b_kv_tiering_regime("a100-80g-qwen32b")
+    print("[3/5] Running Incremental Component Attribution across 4 Workloads...")
     exp2 = experiment_2_component_attribution(args.hardware)
-    print("[3/4] Running 4-Worker Prefix-Affinity Router Benchmark...")
+    print("[4/5] Running 4-Worker Prefix-Affinity Router Benchmark...")
     exp3 = experiment_3_cluster_routing(args.hardware)
-    print("[4/4] Running Real PyTorch Jump-Forward & Bit-Exact KV Offload Microbenchmarks...")
+    print("[5/5] Running Real PyTorch Jump-Forward & Bit-Exact KV Offload Microbenchmarks...")
     exp4 = experiment_4_torch_microbenchmarks()
 
     payload = {
         "exp1_policy_sweep": exp1,
+        "exp1b_kv_tiering_regime": exp1b,
         "exp2_component_attribution": exp2,
         "exp3_cluster_routing": exp3,
         "exp4_torch_microbenchmarks": exp4,

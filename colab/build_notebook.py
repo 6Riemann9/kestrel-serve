@@ -42,7 +42,12 @@ This notebook runs **100% genuine CUDA GPU benchmarks** for **Kestrel** using re
     cells.append(
         nbf.v4.new_code_cell(
             """# Cell 1: Inspect Colab GPU & install Kestrel + HuggingFace + Triton dependencies
-import importlib, os, subprocess, sys, torch
+import importlib
+import os
+import subprocess
+import sys
+
+import torch
 
 assert torch.cuda.is_available(), "No CUDA GPU detected! Switch Colab runtime to T4 / L4 / A100."
 gpu_name = torch.cuda.get_device_name(0)
@@ -68,7 +73,10 @@ for p in (os.path.abspath("src"), os.path.abspath(".")):
         sys.path.insert(0, p)
 importlib.invalidate_caches()
 
-import kestrel, triton
+import triton
+
+import kestrel
+
 print(f"Kestrel {kestrel.__file__} ready in {os.getcwd()} | Triton {triton.__version__}")
 """
         )
@@ -76,7 +84,7 @@ print(f"Kestrel {kestrel.__file__} ready in {os.getcwd()} | Triton {triton.__ver
 
     cells.append(
         nbf.v4.new_markdown_cell(
-            "## Run Full GPU Benchmark Suite (Experiments A, B, C, D)\n"
+            "## Run Full GPU Benchmark Suite (Experiments A, B1, B2, C, D)\n"
             "Executes `benchmarks.run_gpu_benchmark.run_all_gpu_benchmarks` directly on this Colab GPU and saves:\n"
             "- `results/gpu/gpu_benchmark_results.json`\n"
             "- `results/gpu/kestrel_cuda_dual_stream_trace.json` (openable in `https://ui.perfetto.dev`)\n"
@@ -88,8 +96,9 @@ print(f"Kestrel {kestrel.__file__} ready in {os.getcwd()} | Triton {triton.__ver
 
     cells.append(
         nbf.v4.new_code_cell(
-            """# Cell 2: Execute Experiments A-D on real Qwen2.5 + Triton PagedAttention + Dual-Stream CUDA Offload
+            """# Cell 2: Execute Experiments A-D on real Qwen2.5 + SDPA Full Prefill + Split-KV Triton + Async Concurrency
 from pathlib import Path
+
 from benchmarks.run_gpu_benchmark import run_all_gpu_benchmarks
 
 out_dir = Path("results/gpu")
@@ -109,10 +118,10 @@ gpu_results = run_all_gpu_benchmarks(out_dir=out_dir)
             """# Cell 3: Display verified torch.profiler Dual-Stream Overlap Timeline & 3-Panel GPU Summary
 from IPython.display import Image, display
 
-print("=== Real torch.profiler Dual-Stream CUDA Overlap ===")
+print("=== Real torch.profiler Sustained 3-Stream CUDA Overlap ===")
 display(Image(filename="results/gpu/cuda_dual_stream_timeline.png"))
 
-print("\\n=== Real GPU Resume TTFT, 12-Session Anti-OOM, and Jump-Forward Wall-Clock Summary ===")
+print("\\n=== Real GPU Resume TTFT vs Native HF SDPA, Async 12-Session Concurrency, and GPU-Mask Jump-Forward ===")
 display(Image(filename="results/gpu/gpu_benchmark_summary.png"))
 """
         )
@@ -122,6 +131,7 @@ display(Image(filename="results/gpu/gpu_benchmark_summary.png"))
         nbf.v4.new_code_cell(
             """# Cell 4: Print compact JSON summary for README / verification
 import json
+
 print(json.dumps(gpu_results, indent=2))
 """
         )
@@ -131,6 +141,7 @@ print(json.dumps(gpu_results, indent=2))
         nbf.v4.new_code_cell(
             """# Cell 5: Optional — verify real Qwen2.5 live FastAPI `/v1/chat/completions` & `/v1/agent/run`
 from fastapi.testclient import TestClient
+
 from kestrel.engine.live_runtime import LiveHFPagedRuntime
 from kestrel.server.app import create_app
 
@@ -139,7 +150,7 @@ rt = LiveHFPagedRuntime.from_pretrained(
     num_hbm_blocks=256,
     num_host_blocks=1024,
     device="cuda",
-    dtype="fp16",
+    dtype="float16",
     simulated_io_scale=0.1,
 )
 app = create_app(backend="hf", hf_runtime=rt)
@@ -166,10 +177,10 @@ print("Constrained Chat Response:", chat_resp["choices"][0]["message"]["content"
 
 agent_resp = client.post(
     "/v1/agent/run",
-    json={"prompt": "Check T4 vs L4 PCIe bandwidth using sql_query", "mode": "react"},
+    json={"prompt": "Check T4 vs L4 PCIe bandwidth using sql_query", "mode": "bon_pruned", "num_branches": 2},
 ).json()
 print("Live Real-Model Agent Answer:", agent_resp["final_answer"])
-print("Steps:", len(agent_resp["steps"]), "| Jump-Forward tokens:", agent_resp["total_jump_forward_steps_saved"])
+print("Steps:", len(agent_resp["steps"]), "| Pruned:", agent_resp["pruned_branches"], "| Jump-Forward tokens:", agent_resp["total_jump_forward_steps_saved"])
 """
         )
     )
