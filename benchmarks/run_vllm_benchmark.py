@@ -174,8 +174,8 @@ class _VLLMServerProcess:
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as r:
                     if r.status == 200:
                         break
-            except Exception:  # noqa: BLE001
-                pass
+            except OSError:
+                time.sleep(0.1)
             now = time.monotonic()
             if now - last_print >= 15.0:
                 print(f"[vLLM] Waiting for :{self.port} health...", flush=True)
@@ -322,9 +322,8 @@ async def _measure_stream_ttft(
             prompt_toks = int(ch.usage.prompt_tokens)
         if ch.choices and ch.choices[0].delta:
             delta = ch.choices[0].delta
-            if delta.content or delta.tool_calls:
-                if ttft_ms is None:
-                    ttft_ms = (time.perf_counter() - t0) * 1000.0
+            if (delta.content or delta.tool_calls) and ttft_ms is None:
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
     total_ms = (time.perf_counter() - t0) * 1000.0
     return (ttft_ms if ttft_ms is not None else total_ms), total_ms, prompt_toks
 
