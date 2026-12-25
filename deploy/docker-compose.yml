@@ -1,0 +1,62 @@
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    runtime: nvidia
+    ipc: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - PYTHONPATH=/opt/kestrel/src
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ../src:/opt/kestrel/src:ro
+      - huggingface_cache:/root/.cache/huggingface
+    command: >
+      --model Qwen/Qwen2.5-7B-Instruct
+      --dtype bfloat16
+      --max-model-len 16384
+      --gpu-memory-utilization 0.90
+      --max-num-batched-tokens 512
+      --scheduling-policy priority
+      --enable-prefix-caching
+      --enable-auto-tool-choice
+      --tool-call-parser hermes
+      --port 8000
+      --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":8589934592,"eviction_policy":"KestrelToolAwarePolicy","cache_policy_module_path":"kestrel.vllm_plugin.cache_policy"}}'
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+  kestrel-proxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      vllm:
+        condition: service_healthy
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--vllm-urls"
+      - "${KESTREL_VLLM_URLS:-http://vllm:8000}"
+      - "--prefetch-lead-ms"
+      - "500"
+      - "--min-prefetch-rtt-ms"
+      - "800"
+    ports:
+      - "8080:8080"
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  huggingface_cache:

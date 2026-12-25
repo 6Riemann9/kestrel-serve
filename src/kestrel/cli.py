@@ -17,6 +17,9 @@ def _cmd_proxy(args: argparse.Namespace) -> None:
 
     cfg = KestrelProxyConfig(
         vllm_base_url=args.vllm_url,
+        vllm_base_urls=[u.strip() for u in args.vllm_urls.split(",") if u.strip()]
+        if args.vllm_urls
+        else [],
         enable_predictive_prefetch=not args.no_prefetch,
         gate_ephemeral_offload=not args.no_ephemeral_gate,
         prefetch_lead_ms=args.prefetch_lead_ms,
@@ -24,6 +27,8 @@ def _cmd_proxy(args: argparse.Namespace) -> None:
         min_prefetch_chars=args.min_prefetch_chars,
         default_lease_ttl_s=args.default_lease_ttl_s,
         session_idle_ttl_s=args.session_idle_ttl_s,
+        max_backend_imbalance=args.max_backend_imbalance,
+        backend_cooldown_s=args.backend_cooldown_s,
     )
     app = create_proxy_app(cfg)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -90,6 +95,13 @@ def main() -> None:
     p_proxy.add_argument("--host", default="127.0.0.1")
     p_proxy.add_argument("--port", type=int, default=8080)
     p_proxy.add_argument("--vllm-url", default="http://127.0.0.1:8000")
+    p_proxy.add_argument(
+        "--vllm-urls",
+        default="",
+        help="Comma-separated list of vLLM backend URLs for multi-node HRW affinity routing & failover",
+    )
+    p_proxy.add_argument("--max-backend-imbalance", type=int, default=4)
+    p_proxy.add_argument("--backend-cooldown-s", type=float, default=15.0)
     p_proxy.add_argument("--prefetch-lead-ms", type=float, default=220.0)
     p_proxy.add_argument("--min-prefetch-rtt-ms", type=float, default=350.0)
     p_proxy.add_argument("--min-prefetch-chars", type=int, default=4000)

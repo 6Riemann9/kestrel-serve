@@ -7,9 +7,16 @@ name = "kestrel-serve"
 version = "0.3.0"
 description = "Kestrel: Tool-RTT-Aware Out-of-Tree KV Offload Policy & Transparent OpenAI Proxy for vLLM V1"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [{ name = "6Riemann9" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 keywords = [
     "vllm",
     "vllm-plugin",
@@ -44,6 +51,11 @@ dev = [
     "nbformat>=5.10.0",
     "ruff>=0.7.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/6Riemann9/kestrel-serve"
+Repository = "https://github.com/6Riemann9/kestrel-serve"
+Issues = "https://github.com/6Riemann9/kestrel-serve/issues"
 
 [project.scripts]
 kestrel = "kestrel.cli:main"

@@ -1,0 +1,77 @@
+{
+  "title": "Kestrel + vLLM V1 Agent KV Offload Telemetry",
+  "uid": "kestrel-vllm-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "vLLM PCIe CPU Offload Throughput (D2H Store vs H2D Load, MiB/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(vllm:kv_offload_store_bytes_total[1m]) / 1048576",
+          "legendFormat": "D2H Store MiB/s"
+        },
+        {
+          "expr": "rate(vllm:kv_offload_load_bytes_total[1m]) / 1048576",
+          "legendFormat": "H2D Load MiB/s"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "vLLM Prefix Cache Hit Ratio (GPU vs External CPU Offload)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(vllm:prefix_cache_hits_total[1m]) / clamp_min(rate(vllm:prefix_cache_queries_total[1m]), 1)",
+          "legendFormat": "GPU Prefix Hit Rate"
+        },
+        {
+          "expr": "rate(vllm:external_prefix_cache_hits_total[1m]) / clamp_min(rate(vllm:external_prefix_cache_queries_total[1m]), 1)",
+          "legendFormat": "CPU Offload Hit Rate"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Kestrel Proxy Online Tool RTT Quantiles (p50 & p90, ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "kestrel_proxy_tool_rtt_p50_ms",
+          "legendFormat": "{{tool}} p50 (ms)"
+        },
+        {
+          "expr": "kestrel_proxy_tool_rtt_p90_ms",
+          "legendFormat": "{{tool}} p90 (ms)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Kestrel Proxy Predictive Pre-Warms & Backend Routing",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "rate(kestrel_proxy_prefetches_completed_total[1m])",
+          "legendFormat": "Pre-Warms Completed /s"
+        },
+        {
+          "expr": "rate(kestrel_proxy_resumes_after_prefetch_ready_total[1m])",
+          "legendFormat": "Agent Resumes Hitting Ready Pre-Warm /s"
+        },
+        {
+          "expr": "kestrel_proxy_backend_inflight",
+          "legendFormat": "In-Flight ({{backend}})"
+        }
+      ]
+    }
+  ]
+}

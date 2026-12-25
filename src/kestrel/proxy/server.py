@@ -1,28 +1,32 @@
-"""Transparent OpenAI-compatible Tool-RTT-Aware Agent Proxy for Official vLLM V1.
+"""Transparent OpenAI-compatible Tool-RTT-Aware Agent Proxy & Multi-Backend Router for Official vLLM V1.
 
-Sits in front of an unmodified ``vllm serve`` instance (vLLM >= 0.35.0 with
-``OffloadingConnector`` + ``KestrelToolAwarePolicy``) and speaks 100% standard
-OpenAI ``/v1/chat/completions`` (``tools``, ``tool_calls``, streaming SSE, ``usage``):
+Sits in front of one or more unmodified ``vllm serve`` instances (vLLM >= 0.35.0 with
+``OffloadingConnector`` + ``KestrelToolAwarePolicy`` + ``--scheduling-policy priority``)
+and speaks 100% standard OpenAI ``/v1/chat/completions`` (``tools``, ``tool_calls``, SSE):
 
   1. **Zero client changes**: Any OpenAI SDK / LangGraph / MCP / coding agent simply
      points ``base_url`` to Kestrel Proxy instead of vLLM directly.
-  2. **Automatic Tool-RTT Profiling**: Inspects ``tool_calls`` in both streaming SSE and
-     non-streaming responses, measures real wall-clock RTT when the ``role="tool"`` turn
-     returns, and updates online per-tool quantile distributions (``ToolLatencyEstimator``).
-  3. **Lease Injection & Anti-Pollution Gating**:
-     - Tags active multi-turn Agent sessions with ``kv_transfer_params``
-       (``kestrel_session_id``, ``kestrel_tier="agent_lease"``, dynamic ``kestrel_lease_ttl_s``)
-       for ``KestrelToolAwarePolicy`` inside vLLM's CPU OffloadingManager.
-     - Tags 1-shot non-agent requests as ``ephemeral`` (and optionally sets
-       ``max_offload_tokens=0``) so background traffic never pollutes the CPU offload cache
-       or wastes PCIe D2H bandwidth.
-     - Piggybacks ``kestrel_release_sessions`` upon ``finish_reason="stop"`` to immediately
-       reclaim completed sessions from CPU cache.
-  4. **Predictive GPU KV Pre-Warming**: For slow tool pauses whose predicted RTT exceeds
-     ``min_prefetch_rtt_ms``, schedules a low-priority (``priority=10``) ``max_tokens=1``
-     pre-warm against vLLM ``prefetch_lead_ms`` before expected tool return, pulling the
-     agent's evicted multi-thousand-token KV back from CPU RAM into vLLM's live GPU Prefix
-     Cache BEFORE Turn t+1 arrives (cancelled automatically if the tool returns early).
+  2. **Multi-Backend Deterministic Rendezvous Session/Prefix Affinity + Failover**:
+     - Supports multiple vLLM backends (``vllm_base_urls`` / ``--vllm-urls``).
+     - Routes multi-turn Agent sessions via deterministic Rendezvous (HRW) hashing of the
+       full-prefix BLAKE2b ``session_id`` so even **multiple stateless Proxy replicas**
+       behind Nginx/ALB route Turn 1 and Turn 2 to the **exact same vLLM node**.
+     - Automatically breaks hotspot affinity if the primary node's in-flight queue exceeds
+       the least-loaded healthy node by ``max_backend_imbalance``, and fails over cleanly
+       with cooldown circuit-breaking on connection errors / 502 / 503 / 504.
+     - Routes ephemeral 1-shot traffic via least-in-flight load balancing.
+  3. **Zero-Prior Online Tool-RTT Profiling & Lease Control**:
+     - Inspects ``tool_calls`` in both streaming SSE (with zero-buffering & upstream HTTP
+       error passthrough) and JSON responses, learning real per-tool RTT quantiles online
+       with no pre-seeded priors.
+     - Tags active multi-turn Agents (including non-``tools`` multi-turn chats) with
+       dynamic Tool-RTT leases in ``kv_transfer_params``, gates 1-shot D2H writes
+       (``max_offload_tokens=0``), sweeps idle/abandoned sessions past ``session_idle_ttl_s``,
+       and piggybacks per-backend ``kestrel_release_sessions`` upon completion.
+  4. **Predictive GPU KV Pre-Warming & Prometheus Observability**:
+     - Schedules low-priority (``priority=10``) ``max_tokens=1`` pre-warms against the
+       session's pinned vLLM backend before slow tools return (auto-cancelled on early return).
+     - Exposes ``GET /metrics`` (Prometheus 0.0.4) and ``GET /kestrel/stats``.
 """
 
 from __future__ import annotations
@@ -48,9 +52,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class KestrelProxyConfig:
-    """Configuration for the transparent vLLM V1 Tool-RTT Agent Proxy."""
+    """Configuration for the transparent vLLM V1 Tool-RTT Agent Proxy & Router."""
 
     vllm_base_url: str = "http://127.0.0.1:8000"
+    # Optional list of multiple vLLM backend URLs (overrides vllm_base_url when non-empty)
+    vllm_base_urls: list[str] = field(default_factory=list)
     enable_predictive_prefetch: bool = True
     # Gate ephemeral non-agent requests from writing to CPU offload (max_offload_tokens=0)
     gate_ephemeral_offload: bool = True
@@ -69,12 +75,43 @@ class KestrelProxyConfig:
     prefetch_priority: int = 10
     # Reclaim abandoned/crashed agent sessions idle longer than this TTL (prevents _sessions leak)
     session_idle_ttl_s: float = 600.0
+    # Multi-backend hotspot protection & circuit-breaker cooldown
+    max_backend_imbalance: int = 4
+    backend_cooldown_s: float = 15.0
     upstream_timeout_s: float = 300.0
+
+    def resolved_backend_urls(self) -> list[str]:
+        raw = self.vllm_base_urls if self.vllm_base_urls else [self.vllm_base_url]
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for url in raw:
+            clean = url.strip().rstrip("/")
+            if clean and clean not in seen:
+                seen.add(clean)
+                deduped.append(clean)
+        return deduped or ["http://127.0.0.1:8000"]
+
+
+@dataclass
+class _BackendNode:
+    backend_id: str
+    base_url: str
+    client: httpx.AsyncClient
+    owns_client: bool = True
+    inflight: int = 0
+    total_requests: int = 0
+    errors: int = 0
+    unhealthy_until_mono: float = 0.0
+    pending_releases: list[str] = field(default_factory=list)
+
+    def is_healthy(self, now: float) -> bool:
+        return now >= self.unhealthy_until_mono
 
 
 @dataclass
 class _AgentSession:
     session_id: str
+    backend_url: str = ""
     last_active_mono: float = 0.0
     waiting_tool: bool = False
     pending_tools: list[str] = field(default_factory=list)
@@ -101,7 +138,7 @@ def derive_session_id(
 
     Hashes the **full** first system message (if any) and **full** first user message
     incrementally via BLAKE2b so long (>4K char) repo prompts sharing a common boilerplate
-    prefix never collide.
+    prefix never collide and multiple stateless proxy replicas derive identical IDs.
     """
     if headers is not None:
         explicit = headers.get("x-kestrel-session-id") or headers.get("X-Kestrel-Session-Id")
@@ -138,6 +175,14 @@ def derive_session_id(
     return f"anon-{hashlib.blake2b(str(time.monotonic_ns()).encode(), digest_size=6).hexdigest()}"
 
 
+def _rendezvous_score(session_id: str, backend_url: str) -> int:
+    """Highest Random Weight (HRW) score for deterministic multi-replica backend affinity."""
+    digest = hashlib.blake2b(
+        f"{session_id}@{backend_url}".encode(), digest_size=8
+    ).digest()
+    return int.from_bytes(digest, "little")
+
+
 def _estimate_messages_chars(messages: Any) -> int:
     if not isinstance(messages, list):
         return 0
@@ -157,25 +202,48 @@ def _estimate_messages_chars(messages: Any) -> int:
 
 
 class KestrelVLLMProxy:
-    """Stateful Tool-RTT coordinator & transparent proxy targeting official vLLM V1."""
+    """Tool-RTT coordinator, multi-backend affinity router & transparent proxy for official vLLM V1."""
 
     def __init__(
         self,
         config: KestrelProxyConfig | None = None,
         *,
         http_client: httpx.AsyncClient | None = None,
+        http_clients: dict[str, httpx.AsyncClient] | None = None,
     ) -> None:
         self.config = config or KestrelProxyConfig()
-        self.base_url = self.config.vllm_base_url.rstrip("/")
-        self._owns_client = http_client is None
-        self.client = http_client or httpx.AsyncClient(
-            base_url=self.base_url,
-            timeout=httpx.Timeout(self.config.upstream_timeout_s, connect=15.0),
-            limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
-        )
+        urls = self.config.resolved_backend_urls()
+        self.base_url = urls[0]
+        self._backends: list[_BackendNode] = []
+        self._backend_by_url: dict[str, _BackendNode] = {}
+
+        for idx, url in enumerate(urls):
+            if http_clients is not None and url in http_clients:
+                client = http_clients[url]
+                owns = False
+            elif len(urls) == 1 and http_client is not None:
+                client = http_client
+                owns = False
+            else:
+                client = httpx.AsyncClient(
+                    base_url=url,
+                    timeout=httpx.Timeout(self.config.upstream_timeout_s, connect=15.0),
+                    limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
+                )
+                owns = True
+            node = _BackendNode(
+                backend_id=f"vllm-{idx}",
+                base_url=url,
+                client=client,
+                owns_client=owns,
+            )
+            self._backends.append(node)
+            self._backend_by_url[url] = node
+
+        # Preserve .client attribute pointing to primary backend for backward compatibility
+        self.client = self._backends[0].client
         self.latency = ToolLatencyEstimator()
         self._sessions: dict[str, _AgentSession] = {}
-        self._pending_releases: list[str] = []
         self._prefetch_sem = asyncio.Semaphore(max(1, self.config.max_concurrent_prefetches))
 
         # Observable runtime telemetry
@@ -193,13 +261,71 @@ class KestrelVLLMProxy:
         self.sessions_released: int = 0
         self.stale_sessions_swept: int = 0
         self.client_disconnects: int = 0
+        self.backend_failovers: int = 0
+        self.affinity_breaks: int = 0
 
     async def aclose(self) -> None:
         for sess in self._sessions.values():
             if sess.prefetch_task is not None and not sess.prefetch_task.done():
                 sess.prefetch_task.cancel()
-        if self._owns_client:
-            await self.client.aclose()
+        for node in self._backends:
+            if node.owns_client:
+                await node.client.aclose()
+
+    def _select_backend(
+        self,
+        *,
+        session_id: str,
+        is_agent: bool,
+        sess: _AgentSession | None,
+        now: float,
+        exclude_urls: set[str] | None = None,
+    ) -> _BackendNode:
+        """Select optimal vLLM backend using deterministic HRW session affinity + load & health awareness."""
+        excluded = exclude_urls or set()
+        candidates = [
+            b for b in self._backends if b.base_url not in excluded and b.is_healthy(now)
+        ]
+        if not candidates:
+            # All healthy candidates exhausted -> fall back to any non-excluded backend
+            candidates = [b for b in self._backends if b.base_url not in excluded]
+        if not candidates:
+            candidates = list(self._backends)
+        if len(candidates) == 1:
+            return candidates[0]
+
+        least_loaded = min(candidates, key=lambda b: (b.inflight, b.total_requests, b.base_url))
+
+        if not is_agent:
+            return least_loaded
+
+        # Prefer pinned session backend if still healthy; otherwise deterministic Rendezvous HRW
+        # (ensures stateless multi-replica proxies agree on the exact same vLLM node!)
+        preferred: _BackendNode | None = None
+        if sess is not None and sess.backend_url:
+            cand = self._backend_by_url.get(sess.backend_url)
+            if cand is not None and cand in candidates:
+                preferred = cand
+        if preferred is None:
+            preferred = max(candidates, key=lambda b: _rendezvous_score(session_id, b.base_url))
+
+        # Hotspot protection: break affinity only when primary node is severely overloaded
+        if (
+            self.config.max_backend_imbalance > 0
+            and preferred.inflight - least_loaded.inflight >= self.config.max_backend_imbalance
+        ):
+            self.affinity_breaks += 1
+            return least_loaded
+        return preferred
+
+    def _mark_backend_unhealthy(self, node: _BackendNode) -> None:
+        node.errors += 1
+        if len(self._backends) > 1 and self.config.backend_cooldown_s > 0:
+            node.unhealthy_until_mono = time.monotonic() + self.config.backend_cooldown_s
+
+    def _queue_release(self, session_id: str, backend_url: str) -> None:
+        node = self._backend_by_url.get(backend_url) or self._backends[0]
+        node.pending_releases.append(session_id)
 
     def _sweep_stale_sessions(
         self,
@@ -222,7 +348,7 @@ class KestrelVLLMProxy:
                 continue
             if sess.prefetch_task is not None and not sess.prefetch_task.done():
                 sess.prefetch_task.cancel()
-            self._pending_releases.append(sid)
+            self._queue_release(sid, sess.backend_url)
             self.stale_sessions_swept += 1
         return len(stale_ids)
 
@@ -265,12 +391,22 @@ class KestrelVLLMProxy:
         ttl_s = (worst_p95_ms * 2.5) / 1000.0
         return max(self.config.min_lease_ttl_s, min(self.config.max_lease_ttl_s, ttl_s))
 
+    def _attach_pending_releases(self, upstream_body: dict[str, Any], node: _BackendNode) -> None:
+        if not node.pending_releases:
+            return
+        kv_params = dict(upstream_body.get("kv_transfer_params") or {})
+        existing_rel = list(kv_params.get("kestrel_release_sessions") or [])
+        existing_rel.extend(node.pending_releases)
+        node.pending_releases.clear()
+        kv_params["kestrel_release_sessions"] = existing_rel
+        upstream_body["kv_transfer_params"] = kv_params
+
     def _prepare_upstream_body(
         self,
         body: dict[str, Any],
         headers: Any | None = None,
-    ) -> tuple[dict[str, Any], str, bool]:
-        """Enrich incoming OpenAI request with Kestrel ``kv_transfer_params`` and update RTT stats."""
+    ) -> tuple[dict[str, Any], str, bool, _BackendNode]:
+        """Enrich incoming OpenAI request with Kestrel ``kv_transfer_params``, select backend, and update RTT."""
         self.total_requests += 1
         session_id = derive_session_id(body, headers)
         now = time.monotonic()
@@ -295,21 +431,22 @@ class KestrelVLLMProxy:
             sess.prefetch_completed = False
 
         is_agent = self._is_agent_request(body, session_id, headers)
+        backend = self._select_backend(
+            session_id=session_id,
+            is_agent=is_agent,
+            sess=sess,
+            now=now,
+        )
+
         upstream = dict(body)
         kv_params = dict(upstream.get("kv_transfer_params") or {})
-
-        # Drain any completed dead sessions so KestrelToolAwarePolicy demotes them immediately
-        if self._pending_releases:
-            existing_rel = list(kv_params.get("kestrel_release_sessions") or [])
-            existing_rel.extend(self._pending_releases)
-            self._pending_releases.clear()
-            kv_params["kestrel_release_sessions"] = existing_rel
 
         if is_agent:
             self.agent_requests += 1
             if sess is None:
-                sess = _AgentSession(session_id=session_id)
+                sess = _AgentSession(session_id=session_id, backend_url=backend.base_url)
                 self._sessions[session_id] = sess
+            sess.backend_url = backend.base_url
             sess.last_active_mono = now
             sess.turns_seen += 1
             kv_params.setdefault("kestrel_session_id", session_id)
@@ -323,7 +460,8 @@ class KestrelVLLMProxy:
                 self.ephemeral_offloads_gated += 1
 
         upstream["kv_transfer_params"] = kv_params
-        return upstream, session_id, is_agent
+        self._attach_pending_releases(upstream, backend)
+        return upstream, session_id, is_agent, backend
 
     def _on_response_completed(
         self,
@@ -353,11 +491,10 @@ class KestrelVLLMProxy:
             if self.config.enable_predictive_prefetch:
                 self._maybe_schedule_prefetch(sess, req_body, assistant_message)
         elif finish_reason in ("stop", "length"):
-            # Agent completed its task -> queue CPU lease release & clean up session state
             if sess.prefetch_task is not None and not sess.prefetch_task.done():
                 sess.prefetch_task.cancel()
             self._sessions.pop(session_id, None)
-            self._pending_releases.append(session_id)
+            self._queue_release(session_id, sess.backend_url)
             self.sessions_released += 1
 
     def _maybe_schedule_prefetch(
@@ -375,9 +512,8 @@ class KestrelVLLMProxy:
         if _estimate_messages_chars(warm_messages) < self.config.min_prefetch_chars:
             return
 
-        # Pick slowest profiled tool's predicted p50 RTT (parallel tool calls join on the slowest!).
-        # Cold-start guard: if no tool in this pause has any observed sample or explicit prior yet,
-        # rely on CPU lease protection first and observe its true RTT instead of guessing prematurely.
+        # Cold-start guard: rely on CPU lease protection until at least one real RTT sample
+        # (or explicit prior) has been recorded for one of the pending tools.
         profiled_tools = [t for t in sess.pending_tools if self.latency.has_profile(t)]
         if not profiled_tools:
             return
@@ -389,6 +525,7 @@ class KestrelVLLMProxy:
         if pred_p50_ms < self.config.min_prefetch_rtt_ms:
             return
 
+        target_node = self._backend_by_url.get(sess.backend_url) or self._backends[0]
         delay_s = max(0.0, (pred_p50_ms - self.config.prefetch_lead_ms) / 1000.0)
         lease_ttl_s = self._predict_lease_ttl_s(sess.pending_tools)
         warm_payload: dict[str, Any] = {
@@ -403,7 +540,6 @@ class KestrelVLLMProxy:
                 "kestrel_tier": "agent_lease",
                 "kestrel_lease_ttl_s": lease_ttl_s,
                 "kestrel_is_prefetch": True,
-                # Pre-warm only loads CPU->GPU; no need to re-store its 1 dummy output token!
                 "max_offload_tokens": 0,
             },
         }
@@ -422,7 +558,7 @@ class KestrelVLLMProxy:
                     sess.prefetch_fired = True
                     self.prefetches_fired += 1
                     t0 = time.perf_counter()
-                    resp = await self.client.post("/v1/chat/completions", json=warm_payload)
+                    resp = await target_node.client.post("/v1/chat/completions", json=warm_payload)
                     sess.prefetch_duration_ms = (time.perf_counter() - t0) * 1000.0
                     if resp.status_code == 200:
                         sess.prefetch_completed = True
@@ -441,8 +577,82 @@ class KestrelVLLMProxy:
         self.prefetches_scheduled += 1
 
     # ------------------------------------------------------------------
-    # HTTP Handlers (Non-Streaming & Zero-Delay Streaming SSE Passthrough)
+    # HTTP Handlers (Non-Streaming & Zero-Delay Streaming SSE + Failover)
     # ------------------------------------------------------------------
+    async def _send_with_failover(
+        self,
+        *,
+        primary: _BackendNode,
+        upstream_body: dict[str, Any],
+        session_id: str,
+        is_agent: bool,
+        stream: bool,
+    ) -> tuple[httpx.Response, _BackendNode]:
+        """Dispatch request to primary backend, failing over once to a healthy peer on 502/503/504 or transport error."""
+        tried: set[str] = set()
+        node = primary
+        last_exc: Exception | None = None
+        last_resp: httpx.Response | None = None
+
+        max_attempts = min(2, len(self._backends))
+        for attempt in range(max_attempts):
+            tried.add(node.base_url)
+            node.inflight += 1
+            node.total_requests += 1
+            try:
+                if stream:
+                    req = node.client.build_request("POST", "/v1/chat/completions", json=upstream_body)
+                    resp = await node.client.send(req, stream=True)
+                else:
+                    resp = await node.client.post("/v1/chat/completions", json=upstream_body)
+            except (httpx.HTTPError, OSError) as exc:
+                node.inflight = max(0, node.inflight - 1)
+                self._mark_backend_unhealthy(node)
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    self.backend_failovers += 1
+                    node = self._select_backend(
+                        session_id=session_id,
+                        is_agent=is_agent,
+                        sess=None,
+                        now=time.monotonic(),
+                        exclude_urls=tried,
+                    )
+                    self._attach_pending_releases(upstream_body, node)
+                    continue
+                raise
+
+            # Non-streaming completes immediately here; streaming decrements inflight in stream finally!
+            if not stream or resp.status_code != 200:
+                node.inflight = max(0, node.inflight - 1)
+
+            if resp.status_code in (502, 503, 504) and attempt + 1 < max_attempts:
+                if stream:
+                    await resp.aclose()
+                self._mark_backend_unhealthy(node)
+                self.backend_failovers += 1
+                last_resp = resp
+                node = self._select_backend(
+                    session_id=session_id,
+                    is_agent=is_agent,
+                    sess=None,
+                    now=time.monotonic(),
+                    exclude_urls=tried,
+                )
+                if is_agent and session_id in self._sessions:
+                    self._sessions[session_id].backend_url = node.base_url
+                self._attach_pending_releases(upstream_body, node)
+                continue
+
+            if is_agent and session_id in self._sessions:
+                self._sessions[session_id].backend_url = node.base_url
+            return resp, node
+
+        if last_resp is not None:
+            return last_resp, node
+        assert last_exc is not None
+        raise last_exc
+
     async def handle_chat_completions(
         self,
         body: dict[str, Any],
@@ -450,11 +660,20 @@ class KestrelVLLMProxy:
         *,
         request: Request | None = None,
     ) -> Response:
-        upstream_body, session_id, is_agent = self._prepare_upstream_body(body, headers)
+        upstream_body, session_id, is_agent, primary = self._prepare_upstream_body(body, headers)
         is_stream = bool(upstream_body.get("stream", False))
 
+        resp, backend = await self._send_with_failover(
+            primary=primary,
+            upstream_body=upstream_body,
+            session_id=session_id,
+            is_agent=is_agent,
+            stream=is_stream,
+        )
+
+        extra_headers = {"X-Kestrel-Backend": backend.backend_id}
+
         if not is_stream:
-            resp = await self.client.post("/v1/chat/completions", json=upstream_body)
             if resp.status_code == 200:
                 try:
                     data = resp.json()
@@ -483,12 +702,9 @@ class KestrelVLLMProxy:
                 content=resp.content,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type", "application/json"),
+                headers=extra_headers,
             )
 
-        # Open upstream stream BEFORE returning StreamingResponse so non-200 HTTP errors
-        # (400 / 422 / 500 / 503) propagate cleanly with their exact upstream status & body!
-        req = self.client.build_request("POST", "/v1/chat/completions", json=upstream_body)
-        resp = await self.client.send(req, stream=True)
         if resp.status_code != 200:
             try:
                 err_content = await resp.aread()
@@ -498,9 +714,9 @@ class KestrelVLLMProxy:
                 content=err_content,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type", "application/json"),
+                headers=extra_headers,
             )
 
-        # Streaming SSE passthrough with zero-buffering chunk yield + incremental tool_calls sniff
         async def _stream_passthrough() -> AsyncIterator[bytes]:
             finish_reason: str | None = None
             content_parts: list[str] = []
@@ -555,6 +771,7 @@ class KestrelVLLMProxy:
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                         logger.debug("Skipping malformed SSE chunk inspection: %s", exc)
             finally:
+                backend.inflight = max(0, backend.inflight - 1)
                 await resp.aclose()
 
             if disconnected and finish_reason is None:
@@ -584,11 +801,24 @@ class KestrelVLLMProxy:
             _stream_passthrough(),
             status_code=resp.status_code,
             media_type=resp.headers.get("content-type", "text/event-stream"),
+            headers=extra_headers,
         )
 
     def stats_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
         return {
             "vllm_base_url": self.base_url,
+            "vllm_backends": [
+                {
+                    "backend_id": b.backend_id,
+                    "base_url": b.base_url,
+                    "healthy": b.is_healthy(now),
+                    "inflight": b.inflight,
+                    "total_requests": b.total_requests,
+                    "errors": b.errors,
+                }
+                for b in self._backends
+            ],
             "enable_predictive_prefetch": self.config.enable_predictive_prefetch,
             "gate_ephemeral_offload": self.config.gate_ephemeral_offload,
             "total_requests": self.total_requests,
@@ -607,11 +837,14 @@ class KestrelVLLMProxy:
             "sessions_released": self.sessions_released,
             "stale_sessions_swept": self.stale_sessions_swept,
             "client_disconnects": self.client_disconnects,
+            "backend_failovers": self.backend_failovers,
+            "affinity_breaks": self.affinity_breaks,
             "tool_latency_profiles": self.latency.snapshot(),
         }
 
     def render_prometheus_metrics(self) -> str:
         """Render Prometheus exposition format (0.0.4) for production observability."""
+        now = time.monotonic()
         lines = [
             "# HELP kestrel_proxy_requests_total Total OpenAI chat completion requests handled by Kestrel Proxy.",
             "# TYPE kestrel_proxy_requests_total counter",
@@ -656,7 +889,24 @@ class KestrelVLLMProxy:
             "# HELP kestrel_proxy_client_disconnects_total Streaming SSE requests aborted by client disconnect.",
             "# TYPE kestrel_proxy_client_disconnects_total counter",
             f"kestrel_proxy_client_disconnects_total {self.client_disconnects}",
+            "# HELP kestrel_proxy_backend_failovers_total Multi-backend failover retries triggered.",
+            "# TYPE kestrel_proxy_backend_failovers_total counter",
+            f"kestrel_proxy_backend_failovers_total {self.backend_failovers}",
+            "# HELP kestrel_proxy_affinity_breaks_total Affinity breaks triggered by hotspot load imbalance.",
+            "# TYPE kestrel_proxy_affinity_breaks_total counter",
+            f"kestrel_proxy_affinity_breaks_total {self.affinity_breaks}",
+            "# HELP kestrel_proxy_backend_requests_total Requests routed to each vLLM backend.",
+            "# TYPE kestrel_proxy_backend_requests_total counter",
+            "# HELP kestrel_proxy_backend_inflight Current in-flight requests per vLLM backend.",
+            "# TYPE kestrel_proxy_backend_inflight gauge",
+            "# HELP kestrel_proxy_backend_healthy Whether each vLLM backend is healthy (1) or cooling down (0).",
+            "# TYPE kestrel_proxy_backend_healthy gauge",
         ]
+        for b in self._backends:
+            lines.append(f'kestrel_proxy_backend_requests_total{{backend="{b.backend_id}"}} {b.total_requests}')
+            lines.append(f'kestrel_proxy_backend_inflight{{backend="{b.backend_id}"}} {b.inflight}')
+            lines.append(f'kestrel_proxy_backend_healthy{{backend="{b.backend_id}"}} {1 if b.is_healthy(now) else 0}')
+
         profiles = self.latency.snapshot()
         if profiles:
             lines.extend(
@@ -679,7 +929,7 @@ def create_proxy_app(
     *,
     proxy: KestrelVLLMProxy | None = None,
 ) -> FastAPI:
-    """Create the transparent FastAPI OpenAI Proxy for official vLLM V1."""
+    """Create the transparent FastAPI OpenAI Proxy & Multi-Backend Router for official vLLM V1."""
     kproxy = proxy or KestrelVLLMProxy(config)
 
     @asynccontextmanager
@@ -692,7 +942,7 @@ def create_proxy_app(
     app = FastAPI(
         title="Kestrel vLLM V1 Tool-RTT Agent Proxy",
         version="0.3.0",
-        description="Transparent OpenAI-compatible Tool-RTT Lease & Predictive Prefetch Proxy for vLLM V1",
+        description="Transparent OpenAI-compatible Tool-RTT Lease, Multi-Backend Router & Predictive Prefetch Proxy for vLLM V1",
         lifespan=_lifespan,
     )
     app.state.proxy = kproxy
@@ -700,14 +950,21 @@ def create_proxy_app(
     @app.get("/health")
     @app.get("/healthz")
     async def health() -> JSONResponse:
-        try:
-            r = await kproxy.client.get("/health", timeout=5.0)
-            upstream_ok = r.status_code == 200
-        except (httpx.HTTPError, OSError):
-            upstream_ok = False
+        backend_status: dict[str, bool] = {}
+        for b in kproxy._backends:
+            try:
+                r = await b.client.get("/health", timeout=5.0)
+                backend_status[b.backend_id] = r.status_code == 200
+            except (httpx.HTTPError, OSError):
+                backend_status[b.backend_id] = False
+        any_ok = any(backend_status.values())
         return JSONResponse(
-            {"status": "ok" if upstream_ok else "degraded", "upstream_vllm_ok": upstream_ok},
-            status_code=200 if upstream_ok else 503,
+            {
+                "status": "ok" if any_ok else "degraded",
+                "upstream_vllm_ok": any_ok,
+                "backends": backend_status,
+            },
+            status_code=200 if any_ok else 503,
         )
 
     @app.get("/kestrel/stats")
@@ -723,7 +980,9 @@ def create_proxy_app(
 
     @app.get("/v1/models")
     async def list_models() -> Response:
-        r = await kproxy.client.get("/v1/models")
+        now = time.monotonic()
+        healthy = [b for b in kproxy._backends if b.is_healthy(now)] or kproxy._backends
+        r = await healthy[0].client.get("/v1/models")
         return Response(
             content=r.content,
             status_code=r.status_code,

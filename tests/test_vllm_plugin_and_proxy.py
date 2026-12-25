@@ -509,3 +509,116 @@ async def test_kestrel_proxy_zombie_ttl_multiturn_protection_and_zero_prior_lear
         assert abandoned_sid in (recorded[-1]["kv_transfer_params"].get("kestrel_release_sessions") or [])
 
     await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_kestrel_proxy_multi_backend_stateless_replicas_and_failover():
+    """Verify multi-backend deterministic HRW affinity across 2 stateless proxies + automatic failover."""
+    from pathlib import Path
+
+    hits_a: list[dict[str, Any]] = []
+    hits_b: list[dict[str, Any]] = []
+    fail_a = {"enabled": False}
+
+    def _make_backend_handler(bucket: list[dict[str, Any]], *, can_fail: bool = False):
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/health":
+                return httpx.Response(503 if (can_fail and fail_a["enabled"]) else 200, json={"status": "ok"})
+            if can_fail and fail_a["enabled"]:
+                return httpx.Response(503, json={"error": {"message": "backend_a_overloaded"}})
+            body = json.loads(request.content.decode("utf-8"))
+            bucket.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-multi",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                },
+            )
+
+        return _handler
+
+    urls = ["http://vllm-a:8000", "http://vllm-b:8000"]
+    clients_1 = {
+        urls[0]: httpx.AsyncClient(base_url=urls[0], transport=httpx.MockTransport(_make_backend_handler(hits_a, can_fail=True))),
+        urls[1]: httpx.AsyncClient(base_url=urls[1], transport=httpx.MockTransport(_make_backend_handler(hits_b))),
+    }
+    clients_2 = {
+        urls[0]: httpx.AsyncClient(base_url=urls[0], transport=httpx.MockTransport(_make_backend_handler(hits_a, can_fail=True))),
+        urls[1]: httpx.AsyncClient(base_url=urls[1], transport=httpx.MockTransport(_make_backend_handler(hits_b))),
+    }
+
+    # Two completely independent stateless Proxy replicas sharing ZERO memory!
+    proxy_1 = KestrelVLLMProxy(KestrelProxyConfig(vllm_base_urls=urls, backend_cooldown_s=30.0), http_clients=clients_1)
+    proxy_2 = KestrelVLLMProxy(KestrelProxyConfig(vllm_base_urls=urls, backend_cooldown_s=30.0), http_clients=clients_2)
+    app_1 = create_proxy_app(proxy=proxy_1)
+    app_2 = create_proxy_app(proxy=proxy_2)
+
+    tools = [{"type": "function", "function": {"name": "pytest_sandbox", "parameters": {}}}]
+    base_msgs = [
+        {"role": "system", "content": "You are a multi-replica coding agent."},
+        {"role": "user", "content": "Inspect kestrel multi-backend HRW session routing."},
+    ]
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_1), base_url="http://proxy-1") as c1,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_2), base_url="http://proxy-2") as c2,
+    ):
+        # Turn 1 hits Proxy Replica 1; Turn 2 hits Proxy Replica 2 -> MUST land on the SAME vLLM backend
+        # with the EXACT SAME kestrel_session_id!
+        r1 = await c1.post("/v1/chat/completions", json={"model": "qwen", "messages": base_msgs, "tools": tools})
+        r2 = await c2.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen",
+                "messages": [*base_msgs, {"role": "assistant", "content": "working"}, {"role": "user", "content": "turn 2"}],
+                "tools": tools,
+            },
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.headers["x-kestrel-backend"] == r2.headers["x-kestrel-backend"]
+        chosen_bucket = hits_a if r1.headers["x-kestrel-backend"] == "vllm-0" else hits_b
+        assert len(chosen_bucket) == 2
+        assert (
+            chosen_bucket[0]["kv_transfer_params"]["kestrel_session_id"]
+            == chosen_bucket[1]["kv_transfer_params"]["kestrel_session_id"]
+        )
+
+        # Simulate backend A returning 503 -> Proxy 1 MUST fail over cleanly to backend B!
+        fail_a["enabled"] = True
+        # Send enough distinct sessions to guarantee at least one hashes to backend A and fails over
+        for k in range(6):
+            rf = await c1.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "qwen",
+                    "messages": [{"role": "user", "content": f"failover-probe-session-{k}"}],
+                    "tools": tools,
+                },
+            )
+            assert rf.status_code == 200
+            assert rf.headers["x-kestrel-backend"] == "vllm-1"
+        assert proxy_1.backend_failovers >= 1
+
+        # Verify /metrics exposes per-backend telemetry
+        rm = await c1.get("/metrics")
+        assert rm.status_code == 200
+        assert 'kestrel_proxy_backend_requests_total{backend="vllm-1"}' in rm.text
+        assert "kestrel_proxy_backend_failovers_total" in rm.text
+
+    # Verify deploy artifacts exist and contain valid production wiring (zero extra test deps)
+    repo_root = Path(__file__).resolve().parent.parent
+    compose_txt = (repo_root / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "KestrelToolAwarePolicy" in compose_txt and "kestrel-proxy:" in compose_txt
+    assert "--scheduling-policy priority" in compose_txt and "--max-num-batched-tokens 512" in compose_txt
+    prom_txt = (repo_root / "deploy" / "prometheus.yml").read_text(encoding="utf-8")
+    assert "kestrel-proxy:8080" in prom_txt and "vllm:8000" in prom_txt
+    graf = json.loads((repo_root / "deploy" / "grafana-dashboard.json").read_text(encoding="utf-8"))
+    assert len(graf["panels"]) == 4
+    dockerfile_txt = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["kestrel", "proxy"]' in dockerfile_txt
+
+    await proxy_1.aclose()
+    await proxy_2.aclose()
+    for cl in (*clients_1.values(), *clients_2.values()):
+        await cl.aclose()

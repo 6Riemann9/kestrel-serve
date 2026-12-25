@@ -227,13 +227,21 @@ class KestrelToolAwarePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         params = getattr(req_context, "kv_transfer_params", None)
-        if not isinstance(params, dict):
+        kv_hints = getattr(req_context, "kv_hints", None)
+        if not isinstance(params, dict) and not isinstance(kv_hints, dict):
             return
-        self._process_releases(params)
+        params_dict: dict[str, Any] = dict(params) if isinstance(params, dict) else {}
+        if isinstance(kv_hints, dict):
+            # Forward-compatible with vLLM RFC #53421 / PR #68333 KvHintsEnvelope
+            params_dict.setdefault("kestrel_session_id", kv_hints.get("session_id"))
+            params_dict.setdefault("kestrel_lease_ttl_s", kv_hints.get("ttl_s"))
+            if kv_hints.get("ephemeral"):
+                params_dict.setdefault("kestrel_tier", "ephemeral")
+        self._process_releases(params_dict)
 
-        tier = params.get("kestrel_tier")
-        session_id = params.get("kestrel_session_id")
-        raw_ttl = params.get("kestrel_lease_ttl_s")
+        tier = params_dict.get("kestrel_tier")
+        session_id = params_dict.get("kestrel_session_id")
+        raw_ttl = params_dict.get("kestrel_lease_ttl_s")
 
         if tier == "ephemeral":
             for key in keys:
