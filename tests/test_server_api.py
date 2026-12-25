@@ -271,3 +271,50 @@ async def test_live_hf_runtime_true_continuous_batching_streaming_and_multi_bran
     assert engine.allocatable_hbm_blocks == 256
     assert engine.free_host_blocks == 256
 
+
+async def test_live_hf_runtime_tight_hbm_admission_headroom_prevents_decode_boundary_oom() -> None:
+    """Reproduce tight-HBM decode block-boundary OOM hazard: 6 concurrent sessions on 2-session HBM pool."""
+    import asyncio
+
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from kestrel.decoding.tokenizer import SimpleSubwordTokenizer
+    from kestrel.engine.live_runtime import LiveHFPagedRuntime
+    from kestrel.engine.paged_qwen import KestrelPagedQwenEngine
+
+    torch.manual_seed(99)
+    tok = SimpleSubwordTokenizer()
+    cfg = Qwen2Config(
+        vocab_size=tok.vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+    )
+    hf_model = Qwen2ForCausalLM(cfg)
+    # Tight pool: 18 blocks of size 8 (144 tokens total). Each request uses ~6 blocks (48 tok) + decode crosses boundary!
+    engine = KestrelPagedQwenEngine(
+        hf_model, num_hbm_blocks=18, num_host_blocks=64, block_size=8, device="cpu", dtype=torch.float32
+    )
+    rt = LiveHFPagedRuntime(engine, tok, model_id="Qwen/TightPool-Micro", simulated_io_scale=0.01)
+
+    # 6 concurrent sessions whose initial prompts end right on a block boundary (40 toks = 5 full blocks)
+    # and decode 12 tokens crossing 2 more block boundaries -> would OOM without headroom reservation!
+    async def _run_one(i: int) -> None:
+        prompt_ids = [10 + ((i * 7 + j) % 100) for j in range(40)]
+        await rt._submit_generation(
+            seq_id=f"tight-{i}",
+            prompt_ids=prompt_ids,
+            max_new_tokens=12,
+            temperature=0.0,
+            use_prefix_cache=False,
+        )
+
+    await asyncio.gather(*[_run_one(i) for i in range(6)])
+    engine.verify_slot_invariants()
+    assert engine.active_hbm_blocks == 0
+

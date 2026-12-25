@@ -586,10 +586,12 @@ async def _run_async_concurrency_policy(
                         def _try_pf() -> None:
                             st = engine.get_sequence(seq_id)
                             if st is not None and st.tier == "host_pinned":
-                                try:
-                                    engine.prefetch_sequence_async(seq_id)
-                                except KestrelOOMError:
-                                    pass
+                                reserved = rt._reserved_decode_headroom_blocks()
+                                if engine.allocatable_hbm_blocks >= len(st.host_block_table) + reserved + 4:
+                                    try:
+                                        engine.prefetch_sequence_async(seq_id)
+                                    except KestrelOOMError:
+                                        pass
 
                         await rt._run_control_op(_try_pf)
 

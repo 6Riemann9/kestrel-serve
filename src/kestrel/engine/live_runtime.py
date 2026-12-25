@@ -384,8 +384,46 @@ class LiveHFPagedRuntime:
             return
         req.pending_decode_token = next_tid
 
+    def _estimate_needed_hbm_blocks(self, req: _LiveGenRequest) -> int:
+        """Exact upper-bound HBM blocks needed for ``req`` (prefill + full max_new_tokens decode)."""
+        bs = self.engine.block_size
+        st = self.engine.get_sequence(req.seq_id)
+        if req.continue_existing and st is not None:
+            cur_len = st.context_len
+            cur_hbm = len(st.hbm_block_table)
+            target_len = cur_len + len(req.prompt_ids) + req.max_new_tokens
+            target_blks = (target_len + bs - 1) // bs
+            if st.tier == "host_pinned":
+                # Needs fresh HBM slots for its offloaded private suffix + growth blocks
+                return len(st.host_block_table) + max(0, target_blks - (cur_hbm + len(st.host_block_table)))
+            if st.tier == "evicted":
+                return target_blks
+            return max(0, target_blks - cur_hbm)
+        # Fresh sequence (account conservatively for miss blocks + decode growth)
+        total_len = len(req.prompt_ids) + req.max_new_tokens
+        total_blks = (total_len + bs - 1) // bs
+        if req.use_prefix_cache and self.engine.enable_prefix_cache:
+            matched_slots, _ = self.engine._match_prefix_blocks(req.prompt_ids)
+            return max(1, total_blks - len(matched_slots))
+        return total_blks
+
+    def _reserved_decode_headroom_blocks(self) -> int:
+        """Blocks reserved so currently active decode sequences never OOM crossing a block boundary."""
+        bs = self.engine.block_size
+        reserved = 0
+        for r in self._active_decodes:
+            if r.finished:
+                continue
+            st = self.engine.get_sequence(r.seq_id)
+            if st is None:
+                continue
+            rem_toks = max(0, r.max_new_tokens - len(r.generated_ids))
+            target_blks = (st.context_len + rem_toks + bs - 1) // bs
+            reserved += max(0, target_blks - len(st.hbm_block_table))
+        return reserved
+
     def _run_one_engine_step_sync(self) -> bool:
-        """Execute ONE non-blocking poll + control ops + prefill admission + batched decode step."""
+        """Execute ONE non-blocking poll + control ops + headroom-guarded prefill + batched decode step."""
         did_work = False
         with self._engine_thread_lock:
             # 1. Non-blocking CUDA event poll to reclaim completed D2H HBM slots (zero sync stall!)
@@ -406,10 +444,25 @@ class LiveHFPagedRuntime:
                     if not fut.done():
                         fut.set_exception(exc)
 
-            # 3. Admit ready prefills / resumes (with genuine HBM backpressure if pool is momentarily full)
+            # 3. Admit ready prefills / resumes with strict admission headroom reservation.
+            #    Prioritize `continue_existing` resumes (already holding HBM blocks) ahead of
+            #    cold prefills to prevent Banker's-algorithm deadlock under tight HBM budgets!
+            if len(self._pending_prefills) > 1:
+                ordered = sorted(self._pending_prefills, key=lambda r: 0 if r.continue_existing else 1)
+                self._pending_prefills = deque(ordered)
             deferred: list[_LiveGenRequest] = []
             while self._pending_prefills:
                 req = self._pending_prefills.popleft()
+                needed_blks = self._estimate_needed_hbm_blocks(req)
+                reserved_blks = self._reserved_decode_headroom_blocks()
+                avail_blks = self.engine.allocatable_hbm_blocks
+                has_other_work = bool(self._active_decodes) or any(
+                    s.tier in ("offloading", "hbm_active", "prefetching") and s.seq_id != req.seq_id
+                    for s in self.engine._sequences.values()
+                )
+                if avail_blks < needed_blks + reserved_blks and has_other_work:
+                    deferred.append(req)
+                    continue
                 did_work = True
                 try:
                     if req.continue_existing and self.engine.get_sequence(req.seq_id) is not None:
@@ -428,11 +481,7 @@ class LiveHFPagedRuntime:
                     if not req.finished:
                         self._active_decodes.append(req)
                 except KestrelOOMError as exc:
-                    # Wait for active decodes or in-flight offloads to free HBM slots before failing
-                    has_inflight = bool(self._active_decodes) or any(
-                        s.tier == "offloading" for s in self.engine._sequences.values()
-                    )
-                    if has_inflight:
+                    if has_other_work:
                         deferred.append(req)
                     else:
                         self._finish_request(req, error=exc)
@@ -486,9 +535,13 @@ class LiveHFPagedRuntime:
                 await self._wake_event.wait()
                 continue
 
-            await asyncio.to_thread(self._run_one_engine_step_sync)
+            try:
+                await asyncio.to_thread(self._run_one_engine_step_sync)
+            except RuntimeError:
+                # Event loop / executor shutting down cleanly
+                return
             # Yield cleanly to event loop so concurrent HTTP / SSE / tool coroutines interleave!
-            await asyncio.sleep(0.001 if (not self._active_decodes and has_bg_dma) else 0)
+            await asyncio.sleep(0.001 if (not self._active_decodes and (has_bg_dma or self._pending_prefills)) else 0)
 
     # ------------------------------------------------------------------
     # OpenAI-Compatible Sync & True Token-by-Token SSE Endpoints
@@ -739,8 +792,10 @@ class LiveHFPagedRuntime:
                 def _issue_pf() -> bool:
                     st = self.engine.get_sequence(seq_id)
                     if st is not None and st.tier == "host_pinned":
-                        self.engine.prefetch_sequence_async(seq_id)
-                        return True
+                        reserved = self._reserved_decode_headroom_blocks()
+                        if self.engine.allocatable_hbm_blocks >= len(st.host_block_table) + reserved + 2:
+                            self.engine.prefetch_sequence_async(seq_id)
+                            return True
                     return False
 
                 if await self._run_control_op(_issue_pf):
