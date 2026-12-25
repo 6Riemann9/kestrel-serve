@@ -50,7 +50,7 @@ import uvicorn
 from openai import AsyncOpenAI
 from transformers import AutoTokenizer
 
-from kestrel.agent.tools import ToolRegistry
+from kestrel.agent.tools import build_default_tool_registry
 from kestrel.proxy.server import KestrelProxyConfig, KestrelVLLMProxy, create_proxy_app
 
 
@@ -665,7 +665,7 @@ async def _run_real_openai_agent_e2e(
 ) -> dict[str, Any]:
     """Run a 100% genuine external OpenAI SDK multi-turn tool-calling agent (zero custom headers)."""
     client = AsyncOpenAI(base_url=proxy_base_url, api_key="EMPTY", timeout=120.0)
-    registry = ToolRegistry()
+    registry = build_default_tool_registry(simulated_io_scale=0.0)
     tools = [
         {
             "type": "function",
@@ -734,7 +734,7 @@ async def _run_real_openai_agent_e2e(
                     fargs = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     fargs = {}
-                tool_res = registry.execute(fname, fargs)
+                tool_res = await registry.execute(fname, fargs)
                 executed_tools.append(
                     {"tool": fname, "args": fargs, "output": tool_res.output, "ok": tool_res.ok}
                 )
